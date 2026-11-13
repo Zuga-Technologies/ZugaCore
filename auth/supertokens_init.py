@@ -38,6 +38,43 @@ from core.auth.config import (
 
 logger = logging.getLogger(__name__)
 
+# How far apart the app's clock and the SuperTokens core's clock may be before
+# a fresh access token is refused. The SDK decodes access tokens with PyJWT and
+# no leeway, so a host clock running a few seconds slow makes every token look
+# minted in the future ("The token is not yet valid (iat)"). A token is used
+# within a second of being minted, so every sign-in failed and looped back to
+# /login (2026-11-12: the Railway host ran ~14 s slow after a routine deploy).
+CLOCK_SKEW_LEEWAY_S = 60
+
+
+class _JwtWithLeeway:
+    """The `jwt` module as the SDK sees it, with a default decode leeway."""
+
+    def __init__(self, module: Any) -> None:
+        self._module = module
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._module, name)
+
+    def decode(self, *args: Any, **kwargs: Any) -> Any:
+        kwargs.setdefault("leeway", CLOCK_SKEW_LEEWAY_S)
+        return self._module.decode(*args, **kwargs)
+
+
+def allow_clock_skew() -> None:
+    """Make the SDK's access-token check tolerate CLOCK_SKEW_LEEWAY_S of skew.
+
+    Idempotent. Raises if the SDK stops importing `jwt` in access_token, so an
+    SDK upgrade that moves the check fails loudly in tests instead of silently
+    dropping the leeway.
+    """
+    from supertokens_python.recipe.session import access_token
+
+    current = access_token.jwt  # AttributeError here = the SDK changed shape
+    if isinstance(current, _JwtWithLeeway):
+        return
+    access_token.jwt = _JwtWithLeeway(current)  # type: ignore[assignment]
+
 
 def _build_providers() -> List[ProviderInput]:
     """Build the list of OAuth providers from environment configuration."""
@@ -167,6 +204,7 @@ def _get_token_transfer_method(
 
 def init_supertokens() -> None:
     """Initialize SuperTokens SDK. Call once at app startup."""
+    allow_clock_skew()
     connection_uri = get_supertokens_connection_uri()
     api_key = get_supertokens_api_key()
     api_domain = get_api_domain()

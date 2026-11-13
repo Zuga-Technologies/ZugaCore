@@ -116,7 +116,14 @@ async def _validate_token(token: str) -> CurrentUser | None:
                 anti_csrf_check=False,
                 check_database=False,
             )
-        except (UnauthorisedError, TryRefreshTokenError):
+        except TryRefreshTokenError as exc:
+            # Expired is routine (the client refreshes). Anything else here --
+            # "not yet valid (iat)" from a skewed clock -- refuses every
+            # sign-in, so it must show in the logs (2026-11-12 sign-in loop).
+            if "expired" not in str(exc).lower():
+                logger.warning("access token refused: %s", exc)
+            return None
+        except UnauthorisedError:
             return None
 
         if session is None:
@@ -156,5 +163,5 @@ async def _validate_token(token: str) -> CurrentUser | None:
         )
 
     except Exception as e:
-        logger.debug("SuperTokens token validation failed: %s", e)
+        logger.warning("SuperTokens token validation failed: %s: %s", type(e).__name__, e)
         return None
