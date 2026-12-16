@@ -187,3 +187,33 @@ def test_subscription_updated_takes_the_period_from_the_item(client):
     assert body["status"] == "updated"
     _, period_end = _run(_sub_row("sub_upd"))
     assert abs(period_end.replace(tzinfo=None) - webhooks._ts(later2).replace(tzinfo=None)).total_seconds() < 1
+
+
+# ── chargebacks (charge.dispute.created) ─────────────────────────────
+
+def _topup(client, pi):
+    from core.credits.test_webhooks import _topup_event
+    body = _post(client, "checkout.session.completed", _topup_event(pack="starter", payment_intent=pi)["data"]["object"], f"evt_top_{pi}")
+    assert body["status"] != "error", body
+
+
+def test_dispute_claws_back_from_its_own_payment_intent(client, monkeypatch):
+    """stripe 15.x has no to_dict_recursive(): the old handler swallowed an
+    AttributeError and answered 200, so no chargeback was ever clawed back."""
+    def no_api(_cid):
+        raise AssertionError("a dispute that names its payment_intent needs no API call")
+    monkeypatch.setattr(webhooks.stripe.Charge, "retrieve", no_api)
+    _topup(client, "pi_disp_1")
+    body = _post(client, "charge.dispute.created",
+                 {"id": "dp_1", "object": "dispute", "charge": "ch_disp_1", "payment_intent": "pi_disp_1"}, "evt_dp_1")
+    assert body["status"] == "dispute", body
+    assert body["tokens_clawed_back"] > 0
+
+
+def test_dispute_without_payment_intent_reads_the_charge(client, monkeypatch):
+    monkeypatch.setattr(webhooks.stripe.Charge, "retrieve", lambda cid: stripe.Charge.construct_from(
+        {"id": cid, "object": "charge", "payment_intent": "pi_disp_2"}, "sk_test"))
+    _topup(client, "pi_disp_2")
+    body = _post(client, "charge.dispute.created",
+                 {"id": "dp_2", "object": "dispute", "charge": "ch_disp_2"}, "evt_dp_2")
+    assert body["status"] == "dispute", body

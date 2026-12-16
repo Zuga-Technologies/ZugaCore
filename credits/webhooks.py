@@ -591,12 +591,19 @@ async def _handle_charge_dispute_created(dispute: dict) -> dict:
     if not charge_id or not dispute_id:
         return {"status": "ignored", "reason": "missing charge or dispute id"}
 
-    _init_stripe()
-    try:
-        charge = stripe.Charge.retrieve(charge_id).to_dict_recursive()
-    except Exception as e:
-        logger.warning("Could not fetch charge for dispute %s: %s", dispute_id, e)
-        return {"status": "error", "reason": "stripe_api_error"}
+    # A Dispute names its payment_intent itself, so no API call is needed for a
+    # top-up. The old path called Charge.retrieve(...).to_dict_recursive(), which
+    # stripe 15.x no longer has: the AttributeError was caught, the webhook
+    # answered 200, Stripe never retried, and no chargeback was ever clawed back.
+    payment_intent = dispute.get("payment_intent")
+    if isinstance(payment_intent, dict):
+        payment_intent = payment_intent.get("id")
+    if payment_intent:
+        charge = {"id": charge_id, "payment_intent": payment_intent}
+    else:
+        # Let a Stripe API failure surface as a 500 so Stripe redelivers the event.
+        _init_stripe()
+        charge = stripe.Charge.retrieve(charge_id).to_dict()
 
     return await _claw_back_for_charge(charge, refund_fraction=1.0, idempotency_id=dispute_id, reason="dispute")
 
