@@ -54,6 +54,49 @@ def _get_webhook_secret() -> str:
     return secret
 
 
+# ── Stripe API shape (2025-03-31 "basil" and later) ──────────────────
+# The installed SDK (stripe 15.x) defaults to API 2026-06-24, where
+# current_period_* lives on each subscription ITEM, not the Subscription, and
+# an invoice names its subscription at parent.subscription_details.subscription,
+# not invoice.subscription. Webhook payloads follow the endpoint's API version,
+# which can be either, so every read below tries the new place and falls back
+# to the old one. (hm-#1125, hm-#1176)
+
+def _field(obj, name: str):
+    """Read one field off a webhook dict, a StripeObject or a test stub; None if absent."""
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(name)
+    try:
+        return obj[name]
+    except (KeyError, TypeError, AttributeError):
+        return getattr(obj, name, None)
+
+
+def _ts(value) -> datetime | None:
+    return datetime.fromtimestamp(value, tz=timezone.utc) if value else None
+
+
+def _period_bounds(sub_obj) -> tuple[datetime | None, datetime | None]:
+    """A subscription's current period: from its first item, else the legacy top-level fields."""
+    data = _field(_field(sub_obj, "items"), "data") or []
+    item = data[0] if len(data) else None
+    start = _field(item, "current_period_start") or _field(sub_obj, "current_period_start")
+    end = _field(item, "current_period_end") or _field(sub_obj, "current_period_end")
+    return _ts(start), _ts(end)
+
+
+def _invoice_subscription_id(invoice) -> str | None:
+    """The subscription an invoice bills: legacy invoice.subscription, else parent.subscription_details."""
+    sub = _field(invoice, "subscription")
+    if not sub:
+        sub = _field(_field(_field(invoice, "parent"), "subscription_details"), "subscription")
+    if sub and not isinstance(sub, str):
+        sub = _field(sub, "id")  # expanded object
+    return sub or None
+
+
 # ── Idempotency Guard ────────────────────────────────────────────────
 
 async def _already_processed(stripe_id: str, tx_type: str) -> bool:
@@ -189,8 +232,7 @@ async def _activate_subscription(session: dict, metadata: dict) -> dict:
     period_end = None
     if stripe_sub_id:
         sub_obj = stripe.Subscription.retrieve(stripe_sub_id)
-        period_start = datetime.fromtimestamp(sub_obj.current_period_start, tz=timezone.utc)
-        period_end = datetime.fromtimestamp(sub_obj.current_period_end, tz=timezone.utc)
+        period_start, period_end = _period_bounds(sub_obj)
 
     # Upsert subscription record
     async with get_session() as session_db:
@@ -290,7 +332,7 @@ async def _handle_invoice_paid(invoice: dict) -> dict:
     This fires for every successful subscription payment AFTER the first one
     (the first payment triggers checkout.session.completed instead).
     """
-    stripe_sub_id = invoice.get("subscription")
+    stripe_sub_id = _invoice_subscription_id(invoice)
     if not stripe_sub_id:
         return {"status": "ignored", "reason": "no subscription on invoice"}
 
@@ -321,12 +363,11 @@ async def _handle_invoice_paid(invoice: dict) -> dict:
         # Update period dates from Stripe
         try:
             sub_obj = stripe.Subscription.retrieve(stripe_sub_id)
-            sub.current_period_start = datetime.fromtimestamp(
-                sub_obj.current_period_start, tz=timezone.utc
-            )
-            sub.current_period_end = datetime.fromtimestamp(
-                sub_obj.current_period_end, tz=timezone.utc
-            )
+            period_start, period_end = _period_bounds(sub_obj)
+            if period_start:
+                sub.current_period_start = period_start
+            if period_end:
+                sub.current_period_end = period_end
             sub.status = "active"
         except Exception as e:
             logger.warning("Could not update subscription period: %s", e)
@@ -395,14 +436,11 @@ async def _handle_subscription_updated(subscription: dict) -> dict:
             logger.info("Tier changed: user=%s %s -> %s", sub.user_id, old_tier, new_tier)
 
         # Update period
-        if subscription.get("current_period_start"):
-            sub.current_period_start = datetime.fromtimestamp(
-                subscription["current_period_start"], tz=timezone.utc
-            )
-        if subscription.get("current_period_end"):
-            sub.current_period_end = datetime.fromtimestamp(
-                subscription["current_period_end"], tz=timezone.utc
-            )
+        period_start, period_end = _period_bounds(subscription)
+        if period_start:
+            sub.current_period_start = period_start
+        if period_end:
+            sub.current_period_end = period_end
 
     logger.info("Subscription updated: sub=%s status=%s", stripe_sub_id, status)
     return {"status": "updated", "stripe_status": status}
@@ -435,11 +473,22 @@ async def _handle_payment_failed(payment_intent: dict) -> dict:
     _init_stripe()
     try:
         invoice = stripe.Invoice.retrieve(invoice_id)
-        stripe_sub_id = getattr(invoice, "subscription", None)
+        stripe_sub_id = _invoice_subscription_id(invoice)
     except Exception as e:
         logger.warning("Could not fetch invoice for failed payment: %s", e)
         return {"status": "error", "reason": "stripe_api_error"}
 
+    return await _mark_past_due(stripe_sub_id)
+
+
+async def _handle_invoice_payment_failed(invoice: dict) -> dict:
+    """Handle invoice.payment_failed. On API 2025-03-31+ a PaymentIntent no longer
+    names its invoice, so payment_intent.payment_failed can't find the
+    subscription; this event carries the invoice directly."""
+    return await _mark_past_due(_invoice_subscription_id(invoice))
+
+
+async def _mark_past_due(stripe_sub_id: str | None) -> dict:
     if not stripe_sub_id:
         return {"status": "ignored", "reason": "no subscription on invoice"}
 
@@ -607,6 +656,7 @@ _EVENT_HANDLERS = {
     "customer.subscription.deleted": _handle_subscription_deleted,
     "payment_intent.succeeded": _handle_payment_intent_succeeded,
     "payment_intent.payment_failed": _handle_payment_failed,
+    "invoice.payment_failed": _handle_invoice_payment_failed,
     "setup_intent.succeeded": _handle_setup_intent_succeeded,
     "charge.refunded": _handle_charge_refunded,
     "charge.dispute.created": _handle_charge_dispute_created,
