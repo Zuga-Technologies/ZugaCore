@@ -97,6 +97,46 @@ def _invoice_subscription_id(invoice) -> str | None:
     return sub or None
 
 
+def _tier_for_price(price_id: str | None) -> str | None:
+    """The subscription tier whose Stripe price id is this one. The ids are not in the code:
+    each tier names the env var that holds its id (SUBSCRIPTION_TIERS[tier]["price_env"])."""
+    if not price_id:
+        return None
+    for tier, info in SUBSCRIPTION_TIERS.items():
+        if os.environ.get(info["price_env"], "").strip() == price_id:
+            return tier
+    return None
+
+
+def _line_is_proration(line) -> bool:
+    """A proration line on a bill: legacy line.proration, else the item details on its parent."""
+    if _field(line, "proration") is True:
+        return True
+    return _field(_field(_field(line, "parent"), "subscription_item_details"), "proration") is True
+
+
+def _invoice_tier(invoice) -> str | None:
+    """The tier an invoice bills, read from Stripe's price on its recurring lines.
+
+    The price sits at line.price (id or object) on older API versions and at
+    line.pricing.price_details.price from 2025-03-31. Proration lines are passed over:
+    a mid-cycle plan change puts them on the next renewal beside the plain line for
+    the new plan, and they name the OLD plan too. None when no line names a price we
+    sell, so the caller keeps the tier it has stored.
+    """
+    for line in _field(_field(invoice, "lines"), "data") or []:
+        if _line_is_proration(line):
+            continue
+        price = _field(line, "price")
+        if price and not isinstance(price, str):
+            price = _field(price, "id")
+        price = price or _field(_field(_field(line, "pricing"), "price_details"), "price")
+        tier = _tier_for_price(price)
+        if tier:
+            return tier
+    return None
+
+
 # ── Idempotency Guard ────────────────────────────────────────────────
 
 async def _already_processed(stripe_id: str, tx_type: str) -> bool:
@@ -327,20 +367,28 @@ async def _credit_topup(session: dict, metadata: dict) -> dict:
 
 
 async def _handle_invoice_paid(invoice: dict) -> dict:
-    """Handle invoice.paid — refill subscription tokens on recurring payment.
+    """Handle invoice.paid — refill subscription tokens when a billing cycle renews.
 
-    This fires for every successful subscription payment AFTER the first one
-    (the first payment triggers checkout.session.completed instead).
+    Only an invoice whose billing_reason is subscription_cycle buys a cycle of tokens.
+    A plan change bills a proration invoice (subscription_update), and manual and
+    subscription_threshold invoices exist too: each fires invoice.paid, none renews
+    anything, and crediting them gave a full month of tokens per change.
     """
     stripe_sub_id = _invoice_subscription_id(invoice)
     if not stripe_sub_id:
         return {"status": "ignored", "reason": "no subscription on invoice"}
 
-    # Skip the first invoice — checkout.session.completed handles that
     billing_reason = invoice.get("billing_reason")
     if billing_reason == "subscription_create":
+        # checkout.session.completed handles the first invoice
         logger.debug("Skipping first invoice (handled by checkout): %s", stripe_sub_id)
         return {"status": "skipped", "reason": "first invoice handled by checkout"}
+    if billing_reason != "subscription_cycle":
+        logger.info(
+            "Skipping invoice %s for %s: billing_reason=%r is not a renewal",
+            invoice.get("id"), stripe_sub_id, billing_reason,
+        )
+        return {"status": "skipped", "reason": "invoice is not a billing cycle renewal"}
 
     # Idempotency: use invoice ID as the stripe_id
     invoice_id = invoice.get("id", "")
@@ -371,6 +419,14 @@ async def _handle_invoice_paid(invoice: dict) -> dict:
             sub.status = "active"
         except Exception as e:
             logger.warning("Could not update subscription period: %s", e)
+
+        # The tier Stripe billed beats the stored one: a plan change made in the
+        # customer portal does not rewrite the checkout metadata the row came from.
+        billed_tier = _invoice_tier(invoice)
+        if billed_tier and billed_tier != sub.tier:
+            logger.info("Tier changed on renewal: user=%s %s -> %s", sub.user_id, sub.tier, billed_tier)
+            sub.tier = billed_tier
+            sub.tokens_per_cycle = SUBSCRIPTION_TIERS[billed_tier]["tokens"]
 
         # Capture values before session closes
         user_id = sub.user_id
@@ -556,27 +612,63 @@ async def _claw_back_for_charge(charge: dict, refund_fraction: float, idempotenc
     }
 
 
-async def _handle_charge_refunded(charge: dict) -> dict:
-    """Handle charge.refunded — deduct tokens proportional to refund amount.
+def _charge_refunds(charge: dict) -> list:
+    """Every refund on a charge, newest first.
 
-    Stripe fires this for partial AND full refunds. We compute the refund
-    fraction from amount_refunded/amount and deduct that share of the
-    originally-credited tokens. Floors at zero in the manager — already-spent
-    tokens aren't recovered (standard digital-goods policy).
+    The charge in the event carries the list only on old API versions, and then at most
+    ten of them; when it is missing, cut short, or has a refund with no amount, ask Stripe.
+    A Stripe failure surfaces as a 500 so Stripe redelivers the event.
+    """
+    listed = charge.get("refunds") or {}
+    data = _field(listed, "data") or []
+    complete = (
+        data
+        and not _field(listed, "has_more")
+        and all(_field(r, "id") and isinstance(_field(r, "amount"), int) for r in data)
+    )
+    if complete:
+        return list(data)
+    if not charge.get("id"):
+        return []
+    _init_stripe()
+    return list(stripe.Refund.list(charge=charge["id"], limit=100).auto_paging_iter())
+
+
+async def _handle_charge_refunded(charge: dict) -> dict:
+    """Handle charge.refunded — deduct tokens for each refund's own share.
+
+    Stripe fires this for partial AND full refunds, but charge.amount_refunded is the
+    running total, so it cannot say how much THIS refund was: the second of two
+    partial refunds read that total again and took the first one's share twice. Each
+    refund is clawed back on its own id and its own amount (a share of the originally
+    credited tokens), and one already clawed back is skipped. So the event may be
+    redelivered, or arrive after a later refund's event, and the total stays exact.
+    Floors at zero in the manager — already-spent tokens aren't recovered
+    (standard digital-goods policy).
     """
     amount = charge.get("amount", 0) or 0
     amount_refunded = charge.get("amount_refunded", 0) or 0
     if amount <= 0 or amount_refunded <= 0:
         return {"status": "ignored", "reason": "no refund amount"}
 
-    refund_fraction = amount_refunded / amount
+    results = []
+    for refund in _charge_refunds(charge):
+        if _field(refund, "status") in ("failed", "canceled"):
+            continue  # no money went back, so no tokens come back
+        results.append(await _claw_back_for_charge(
+            charge, _field(refund, "amount") / amount, _field(refund, "id"), reason="refund",
+        ))
 
-    # Each refund object has a unique id — use it for idempotency. Fall back
-    # to a derived key if the refunds list is missing (very old API versions).
-    refunds_list = (charge.get("refunds") or {}).get("data", [])
-    refund_id = refunds_list[0]["id"] if refunds_list else f"refund_{charge.get('id', 'unknown')}"
-
-    return await _claw_back_for_charge(charge, refund_fraction, refund_id, reason="refund")
+    clawed = [r for r in results if r["status"] == "refund"]
+    if clawed:
+        return {
+            "status": "refund",
+            "user_id": clawed[0]["user_id"],
+            "tokens_clawed_back": sum(r["tokens_clawed_back"] for r in clawed),
+        }
+    if not results:
+        return {"status": "ignored", "reason": "no refund to claw back"}
+    return next((r for r in results if r["status"] == "already_processed"), results[0])
 
 
 async def _handle_charge_dispute_created(dispute: dict) -> dict:

@@ -20,6 +20,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from core.credits import webhooks
 from core.credits.routes import router
 
 
@@ -296,6 +297,124 @@ def test_refund_for_unknown_payment_intent_is_ignored(client):
     """Refund event for a payment we never recorded → ignored, no error."""
     body = _post(client, _refund_event(payment_intent="pi_never_seen"))
     assert body["status"] == "ignored"
+
+
+# ── Partial refunds: each one takes back only its own share (hm-#902) ─────
+#
+# Stripe's charge.amount_refunded is the running total, so reading it per event took
+# the whole running share again on every later refund. A refund's own id and own
+# amount are what count. Charge below: 1000 cents bought the 200-token starter pack,
+# so a refund of 250 cents is 50 tokens.
+
+
+def _refund_obj(refund_id: str, amount: int, status: str = "succeeded") -> dict:
+    return {"id": refund_id, "object": "refund", "amount": amount, "status": status}
+
+
+def _partial_event(
+    payment_intent: str, refunds: list[dict] | None, cumulative: int, event_id: str = "evt_partial",
+) -> dict:
+    """charge.refunded after some refunds, newest first. refunds=None: the list is not
+    in the event (Stripe leaves it out unless asked to expand it)."""
+    charge = {
+        "id": "ch_partial", "object": "charge", "payment_intent": payment_intent,
+        "amount": 1000, "amount_refunded": cumulative,
+    }
+    if refunds is not None:
+        charge["refunds"] = {"object": "list", "data": refunds, "has_more": False}
+    return {"id": event_id, "object": "event", "type": "charge.refunded", "data": {"object": charge}}
+
+
+def _listing(*refunds: dict):
+    """What stripe.Refund.list returns: the charge's refunds, newest first."""
+    class Listing:
+        def auto_paging_iter(self):
+            return iter(refunds)
+    return Listing()
+
+
+def test_second_partial_refund_takes_only_its_own_share(client):
+    pi = "pi_two_partials"
+    _post(client, _topup_event(pack="starter", payment_intent=pi))
+    bal_before = _balance(_USER_ID)["purchased"]
+
+    first = _refund_obj("re_p1", 250)
+    second = _refund_obj("re_p2", 250)
+    one = _post(client, _partial_event(pi, [first], 250, "evt_p1"))
+    two = _post(client, _partial_event(pi, [second, first], 500, "evt_p2"))
+
+    assert (one["status"], one["tokens_clawed_back"]) == ("refund", 50)
+    assert (two["status"], two["tokens_clawed_back"]) == ("refund", 50)
+    # 500 of 1000 cents refunded = half of the 200 tokens, in total
+    assert _balance(_USER_ID)["purchased"] == bal_before - 100
+
+
+def test_redelivered_partial_refund_events_claw_back_nothing_more(client):
+    pi = "pi_partial_redelivery"
+    _post(client, _topup_event(pack="starter", payment_intent=pi))
+    first, second = _refund_obj("re_r1", 250), _refund_obj("re_r2", 250)
+    event_1 = _partial_event(pi, [first], 250, "evt_r1")
+    event_2 = _partial_event(pi, [second, first], 500, "evt_r2")
+    _post(client, event_1)
+    _post(client, event_2)
+    after_both = _balance(_USER_ID)["purchased"]
+
+    # Stripe redelivers both, the older one last: its payload still names re_r1 only
+    assert _post(client, event_2)["status"] == "already_processed"
+    assert _post(client, event_1)["status"] == "already_processed"
+    assert _balance(_USER_ID)["purchased"] == after_both
+
+
+def test_refunds_missing_from_the_event_are_listed_from_stripe(client, monkeypatch):
+    """Without the list in the event, the old key was refund_<charge id>: the second
+    partial refund read as already processed and clawed back nothing."""
+    monkeypatch.setattr(webhooks, "_init_stripe", lambda: None)
+    pi = "pi_listed"
+    _post(client, _topup_event(pack="starter", payment_intent=pi))
+    bal_before = _balance(_USER_ID)["purchased"]
+    first, second = _refund_obj("re_l1", 250), _refund_obj("re_l2", 250)
+
+    listed = {}
+    def fake_list(**kwargs):
+        listed.update(kwargs)
+        return _listing(*listing_now)
+    monkeypatch.setattr(webhooks.stripe.Refund, "list", fake_list)
+
+    listing_now = [first]
+    one = _post(client, _partial_event(pi, None, 250, "evt_l1"))
+    listing_now = [second, first]
+    two = _post(client, _partial_event(pi, None, 500, "evt_l2"))
+
+    assert listed["charge"] == "ch_partial"
+    assert (one["tokens_clawed_back"], two["tokens_clawed_back"]) == (50, 50)
+    assert _balance(_USER_ID)["purchased"] == bal_before - 100
+
+
+def test_an_event_that_arrives_late_still_gets_every_refund_once(client, monkeypatch):
+    """Event 2 first: it sees both refunds in Stripe's list and takes both shares.
+    Event 1 afterwards finds both done."""
+    monkeypatch.setattr(webhooks, "_init_stripe", lambda: None)
+    pi = "pi_out_of_order"
+    _post(client, _topup_event(pack="starter", payment_intent=pi))
+    bal_before = _balance(_USER_ID)["purchased"]
+    first, second = _refund_obj("re_o1", 250), _refund_obj("re_o2", 250)
+    monkeypatch.setattr(webhooks.stripe.Refund, "list", lambda **kw: _listing(second, first))
+
+    two = _post(client, _partial_event(pi, None, 500, "evt_o2"))
+    one = _post(client, _partial_event(pi, None, 250, "evt_o1"))
+
+    assert (two["status"], two["tokens_clawed_back"]) == ("refund", 100)
+    assert one["status"] == "already_processed"
+    assert _balance(_USER_ID)["purchased"] == bal_before - 100
+
+
+def test_a_failed_refund_takes_nothing_back(client):
+    pi = "pi_failed_refund"
+    _post(client, _topup_event(pack="starter", payment_intent=pi))
+    bal_before = _balance(_USER_ID)["purchased"]
+    body = _post(client, _partial_event(pi, [_refund_obj("re_f1", 250, status="failed")], 250, "evt_f1"))
+    assert body["status"] == "ignored"
+    assert _balance(_USER_ID)["purchased"] == bal_before
 
 
 # ── Past-due (subscription payment failed) ────────────────────────────────
