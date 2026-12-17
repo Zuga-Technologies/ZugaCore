@@ -26,7 +26,8 @@ import logging
 import os
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, literal, select, update
+from sqlalchemy.orm.attributes import set_committed_value
 
 from core.credits.models import CreditLedger, Subscription, TokenBalance, TokenTransaction
 from core.database.session import get_session
@@ -60,12 +61,14 @@ def _validate_user_id(user_id: str) -> None:
         )
 
 
-# TOCTOU race protection for try_spend lives at the DB layer via
-# SELECT ... FOR UPDATE (see _get_or_create_balance(for_update=True)).
-# Postgres enforces a row lock that holds across all worker processes;
-# SQLite treats the hint as a no-op which is fine for single-process dev.
-# The previous in-process asyncio.Lock approach was unsafe with multiple
-# Railway/uvicorn workers since each worker held its own lock dict.
+# Race protection for the wallet lives in the UPDATE statements, not in a lock.
+# Every balance change is one `column = column + :amount` UPDATE (see _credit and
+# _debit below), and a spend carries its floor in the WHERE clause, so two events on
+# one wallet at the same moment both land and a wallet cannot be spent twice.
+# SELECT ... FOR UPDATE (_get_or_create_balance(for_update=True)) is kept for
+# Postgres, but production is SQLite, where SQLAlchemy drops the hint and it locks
+# nothing: the old read-change-write lost one of two simultaneous changes (hm-#900).
+# An in-process asyncio.Lock was no answer either: each uvicorn worker has its own.
 
 # ── Constants ──────────────────────────────────────────────────────────
 
@@ -126,10 +129,9 @@ async def _get_or_create_balance(
     Welcome grant is only issued when grant_welcome=True (first authenticated
     sign-in). Anonymous / placeholder users get zero tokens.
 
-    When for_update=True, the SELECT acquires a row-level lock (Postgres) so
-    concurrent try_spend calls for the same user serialize at the DB rather
-    than racing in process memory. Required for try_spend's atomicity
-    guarantee under multi-worker deployments.
+    When for_update=True, the SELECT acquires a row-level lock on Postgres. On
+    SQLite (production) it does nothing: what keeps concurrent wallet changes
+    safe is that each one is a single guarded UPDATE (_credit, _debit).
     """
     stmt = select(TokenBalance).where(TokenBalance.user_id == user_id)
     if for_update:
@@ -156,35 +158,179 @@ async def _get_or_create_balance(
     # Expire rollover tokens whose 31-day deadline has passed.
     # Applies to active + canceled subscribers alike — spec is calendar-only.
     # SQLite hands DateTime(timezone=True) back naive; it was stored as UTC.
-    rollover_exp = balance.sub_rollover_exp
-    if rollover_exp is not None and rollover_exp.tzinfo is None:
-        rollover_exp = rollover_exp.replace(tzinfo=timezone.utc)
-    if (
-        balance.sub_rollover > 0
-        and rollover_exp is not None
-        and rollover_exp < datetime.now(timezone.utc)
-    ):
+    for _ in range(_WALLET_ATTEMPTS):
+        rollover_exp = balance.sub_rollover_exp
+        if rollover_exp is not None and rollover_exp.tzinfo is None:
+            rollover_exp = rollover_exp.replace(tzinfo=timezone.utc)
+        if not (
+            balance.sub_rollover > 0
+            and rollover_exp is not None
+            and rollover_exp < datetime.now(timezone.utc)
+        ):
+            break
         expired_amount = balance.sub_rollover
-        balance.sub_rollover = 0
-        balance.sub_rollover_exp = None
-        total_after = (
-            balance.free_tokens + balance.sub_tokens
-            + balance.sub_rollover + balance.purchased_tokens
-        )
-        session.add(TokenTransaction(
-            user_id=user_id,
-            type="expire",
-            amount=-expired_amount,
-            source="subscription_rollover",
-            reason="rollover_expired",
-            balance_after=total_after,
-        ))
-        logger.info(
-            "Expired %s rollover tokens for user %s (deadline passed)",
-            expired_amount, user_id,
-        )
+        # Only expire what we just read: a spend that drew from the rollover, or a
+        # renewal that replaced it, in the meantime makes this miss, and we look again.
+        if await _update_wallet(
+            session, balance,
+            update(TokenBalance).values(sub_rollover=0, sub_rollover_exp=None).where(
+                TokenBalance.sub_rollover == expired_amount,
+                TokenBalance.sub_rollover_exp == balance.sub_rollover_exp,
+            ),
+        ):
+            session.add(TokenTransaction(
+                user_id=user_id,
+                type="expire",
+                amount=-expired_amount,
+                source="subscription_rollover",
+                reason="rollover_expired",
+                balance_after=_wallet_total(balance),
+            ))
+            logger.info(
+                "Expired %s rollover tokens for user %s (deadline passed)",
+                expired_amount, user_id,
+            )
+            break
+        await session.refresh(balance)
 
     return balance
+
+
+# ── Wallet writes: one UPDATE each ────────────────────────────────────
+
+# Spend order: free, then last cycle's rollover, then this cycle, then purchased.
+# (source name written to the ledger, TokenBalance column)
+_SPEND_ORDER = (
+    ("free", "free_tokens"),
+    ("subscription_rollover", "sub_rollover"),
+    ("subscription", "sub_tokens"),
+    ("purchased", "purchased_tokens"),
+)
+
+# What an UPDATE hands back, and what is copied onto the loaded TokenBalance.
+_WALLET_COLUMNS = (
+    "free_tokens", "sub_rollover", "sub_tokens", "purchased_tokens",
+    "sub_rollover_exp", "cap_period_start", "cap_spent_tokens",
+)
+
+# A spend that loses its guard to another writer re-reads and tries again. Every miss
+# means some other writer's UPDATE landed, so this is a bound on bad luck, not a spin.
+_WALLET_ATTEMPTS = 25
+
+
+def _wallet_total(balance: TokenBalance) -> float:
+    return (
+        balance.free_tokens + balance.sub_tokens
+        + balance.sub_rollover + balance.purchased_tokens
+    )
+
+
+async def _update_wallet(session, balance: TokenBalance, stmt) -> bool:
+    """Run an UPDATE on this wallet's row; False if its WHERE guard matched nothing.
+
+    The row's stored values come back in the same statement (RETURNING) and are copied
+    onto `balance` without marking anything changed, so the totals the caller writes to
+    the ledger are exactly what this statement left behind, and nothing is flushed back
+    over another writer's change.
+    """
+    row = (await session.execute(
+        stmt.where(TokenBalance.id == balance.id)
+        .returning(*(getattr(TokenBalance, name) for name in _WALLET_COLUMNS))
+        .execution_options(synchronize_session=False)
+    )).first()
+    if row is None:
+        return False
+    for name, value in zip(_WALLET_COLUMNS, row):
+        set_committed_value(balance, name, value)
+    return True
+
+
+async def _credit(session, balance: TokenBalance, **amounts: float) -> None:
+    """Add to buckets: `column = column + :amount`, whatever the column holds by now."""
+    stmt = update(TokenBalance).values(**{
+        column: getattr(TokenBalance, column) + amount for column, amount in amounts.items()
+    })
+    if not await _update_wallet(session, balance, stmt):
+        raise RuntimeError(f"token wallet {balance.user_id} disappeared during a credit")
+
+
+async def _debit(
+    session,
+    balance: TokenBalance,
+    tokens: float,
+    *,
+    require_full: bool,
+    capped: bool = False,
+    buckets: tuple[tuple[str, str], ...] = _SPEND_ORDER,
+    warn_short: bool = True,
+) -> tuple[list[dict], float] | None:
+    """Take `tokens` from the buckets in order. Returns (deductions, total left).
+
+    Returns None, writing nothing, when `require_full` and the wallet cannot cover it, or
+    when `capped` and the monthly cap would be passed. Without `require_full` it takes
+    what is there and floors at zero.
+
+    The plan is made from the values `balance` holds, then applied in one UPDATE whose
+    WHERE says those values are still true: buckets drained or skipped are unchanged and
+    the last bucket still holds what we take from it. If another writer got in first the
+    UPDATE matches nothing, `balance` is re-read and the plan is made again, so a
+    wallet is never spent below zero and never spent twice.
+    """
+    for _ in range(_WALLET_ATTEMPTS):
+        if require_full and _wallet_total(balance) < tokens:
+            return None
+
+        remaining = tokens
+        deductions: list[dict] = []
+        values: dict = {}
+        guards: list = []
+        for source, column in buckets:
+            have = getattr(balance, column)
+            col = getattr(TokenBalance, column)
+            if remaining > 0 and have > 0:
+                take = min(remaining, have)
+                remaining -= take
+                deductions.append({"source": source, "amount": take})
+                values[column] = col - take
+                # still the bucket we read if more is wanted after it, else just enough
+                guards.append(col == have if remaining > 0 else col >= take)
+            elif remaining > 0:
+                guards.append(col == have)  # skipped as empty: must still be empty
+
+        # Monthly spending cap (opt-in; None = no cap). Rolls every 30 days.
+        if capped and balance.monthly_cap_tokens is not None:
+            now = datetime.now(timezone.utc)
+            start = balance.cap_period_start
+            aware_start = start.replace(tzinfo=timezone.utc) if start and start.tzinfo is None else start
+            same_window = (
+                TokenBalance.cap_period_start.is_(None) if start is None
+                else TokenBalance.cap_period_start == start
+            )
+            guards.append(same_window)
+            if aware_start is None or (now - aware_start) >= timedelta(days=30):
+                if tokens > balance.monthly_cap_tokens:
+                    return None
+                values["cap_period_start"] = now
+                values["cap_spent_tokens"] = tokens
+            else:
+                if (balance.cap_spent_tokens or 0) + tokens > balance.monthly_cap_tokens:
+                    return None
+                spent = func.coalesce(TokenBalance.cap_spent_tokens, 0)
+                values["cap_spent_tokens"] = spent + tokens
+                guards.append(spent + tokens <= TokenBalance.monthly_cap_tokens)
+
+        if not values:
+            return deductions, _wallet_total(balance)  # nothing to take
+        if await _update_wallet(session, balance, update(TokenBalance).values(**values).where(*guards)):
+            if warn_short and remaining > 0.01:  # floating point tolerance
+                logger.warning(
+                    "Incomplete token deduction for user %s: wanted %.1f, short %.1f",
+                    balance.user_id, tokens, remaining,
+                )
+            return deductions, _wallet_total(balance)
+        await session.refresh(balance)
+
+    raise RuntimeError(f"token wallet {balance.user_id} kept changing under a debit of {tokens}")
 
 
 
@@ -205,51 +351,6 @@ async def issue_welcome_grant_if_new(user_id: str) -> bool:
         await session.commit()
         logger.info("Issued welcome grant for authenticated user %s", user_id)
         return True
-
-
-async def _deduct_tokens(session, balance: TokenBalance, tokens: float, reason: str) -> list[dict]:
-    """Deduct tokens from wallets in priority order: free → sub → purchased.
-
-    Returns a list of deductions made (for transaction logging).
-    """
-    remaining = tokens
-    deductions = []
-
-    # 1. Free daily tokens first
-    if remaining > 0 and balance.free_tokens > 0:
-        take = min(remaining, balance.free_tokens)
-        balance.free_tokens -= take
-        remaining -= take
-        deductions.append({"source": "free", "amount": take})
-
-    # 2. Subscription rollover (older tokens first)
-    if remaining > 0 and balance.sub_rollover > 0:
-        take = min(remaining, balance.sub_rollover)
-        balance.sub_rollover -= take
-        remaining -= take
-        deductions.append({"source": "subscription_rollover", "amount": take})
-
-    # 3. Current subscription tokens
-    if remaining > 0 and balance.sub_tokens > 0:
-        take = min(remaining, balance.sub_tokens)
-        balance.sub_tokens -= take
-        remaining -= take
-        deductions.append({"source": "subscription", "amount": take})
-
-    # 4. Purchased tokens last (never expire, most valuable)
-    if remaining > 0 and balance.purchased_tokens > 0:
-        take = min(remaining, balance.purchased_tokens)
-        balance.purchased_tokens -= take
-        remaining -= take
-        deductions.append({"source": "purchased", "amount": take})
-
-    if remaining > 0.01:  # floating point tolerance
-        logger.warning(
-            "Incomplete token deduction for user %s: wanted %.1f, short %.1f",
-            balance.user_id, tokens, remaining,
-        )
-
-    return deductions
 
 
 # ── Public API ────────────────────────────────────────────────────────
@@ -308,13 +409,10 @@ async def try_spend(
 ) -> bool:
     """Atomic check-and-deduct: prevents TOCTOU race conditions.
 
-    Acquires a DB row-level lock on the user's TokenBalance row via
-    SELECT ... FOR UPDATE, then checks balance, deducts tokens, and writes
-    audit trail in a single transaction. Returns True if spend succeeded,
-    False if insufficient tokens.
-
-    The DB-level lock holds across all worker processes (Postgres prod);
-    SQLite (dev) treats the hint as a no-op which is fine for single-worker.
+    Checks the balance, deducts tokens and writes the audit trail in a single
+    transaction. The deduction is one UPDATE whose WHERE clause holds the floor (see
+    _debit), so it is atomic on SQLite too, where SELECT ... FOR UPDATE does nothing.
+    Returns True if spend succeeded, False if insufficient tokens or over the cap.
 
     This is the PREFERRED way to spend tokens. Use this instead of
     separate can_spend() + record_spend() calls.
@@ -333,40 +431,12 @@ async def try_spend(
     async with get_session() as session:
         balance = await _get_or_create_balance(session, user_id, for_update=True)
 
-        total = (
-            balance.free_tokens
-            + balance.sub_tokens
-            + balance.sub_rollover
-            + balance.purchased_tokens
-        )
-
-        if total < tokens:
+        # Deduct tokens from wallets in priority order, counting them against the
+        # monthly cap window (opt-in; rolls every 30 days)
+        debited = await _debit(session, balance, tokens, require_full=True, capped=True)
+        if debited is None:
             return False
-
-        # Monthly spending cap (opt-in; None = no cap). Rolls every 30 days.
-        if balance.monthly_cap_tokens is not None:
-            now = datetime.now(timezone.utc)
-            start = balance.cap_period_start
-            if start is not None and start.tzinfo is None:
-                start = start.replace(tzinfo=timezone.utc)
-            if start is None or (now - start) >= timedelta(days=30):
-                balance.cap_period_start = now
-                balance.cap_spent_tokens = 0
-            if (balance.cap_spent_tokens or 0) + tokens > balance.monthly_cap_tokens:
-                return False
-
-        # Deduct tokens from wallets in priority order
-        deductions = await _deduct_tokens(session, balance, tokens, reason)
-
-        # Count this spend against the monthly cap window
-        if balance.monthly_cap_tokens is not None:
-            balance.cap_spent_tokens = (balance.cap_spent_tokens or 0) + tokens
-
-        # Calculate total balance after deduction
-        total_after = (
-            balance.free_tokens + balance.sub_tokens
-            + balance.sub_rollover + balance.purchased_tokens
-        )
+        deductions, total_after = debited
 
         source_summary = ", ".join(f"{d['source']}={d['amount']:.1f}" for d in deductions)
 
@@ -508,13 +578,7 @@ async def record_spend(
         balance = await _get_or_create_balance(session, user_id)
 
         # Deduct tokens from wallets in priority order
-        deductions = await _deduct_tokens(session, balance, tokens, reason)
-
-        # Calculate total balance after deduction
-        total_after = (
-            balance.free_tokens + balance.sub_tokens
-            + balance.sub_rollover + balance.purchased_tokens
-        )
+        deductions, total_after = await _debit(session, balance, tokens, require_full=False)
 
         # Log deduction sources for debugging
         source_summary = ", ".join(f"{d['source']}={d['amount']:.1f}" for d in deductions)
@@ -553,12 +617,8 @@ async def add_purchased_tokens(user_id: str, tokens: float, stripe_id: str | Non
         raise ValueError(f"tokens must be positive, got {tokens}")
     async with get_session() as session:
         balance = await _get_or_create_balance(session, user_id)
-        balance.purchased_tokens += tokens
-
-        total = (
-            balance.free_tokens + balance.sub_tokens
-            + balance.sub_rollover + balance.purchased_tokens
-        )
+        await _credit(session, balance, purchased_tokens=tokens)
+        total = _wallet_total(balance)
 
         session.add(TokenTransaction(
             user_id=user_id,
@@ -590,13 +650,11 @@ async def claw_back_purchased_tokens(
         raise ValueError(f"tokens must be positive, got {tokens}")
     async with get_session() as session:
         balance = await _get_or_create_balance(session, user_id)
-        actual = min(balance.purchased_tokens, tokens)
-        balance.purchased_tokens -= actual
-
-        total = (
-            balance.free_tokens + balance.sub_tokens
-            + balance.sub_rollover + balance.purchased_tokens
+        deductions, total = await _debit(
+            session, balance, tokens, require_full=False,
+            buckets=(("purchased", "purchased_tokens"),), warn_short=False,
         )
+        actual = sum(d["amount"] for d in deductions)
 
         session.add(TokenTransaction(
             user_id=user_id,
@@ -625,17 +683,21 @@ async def add_subscription_tokens(user_id: str, tokens: float, stripe_id: str | 
     async with get_session() as session:
         balance = await _get_or_create_balance(session, user_id)
 
-        # Roll over unused current sub tokens (max 1 cycle)
-        if balance.sub_tokens > 0:
-            balance.sub_rollover = balance.sub_tokens
-            balance.sub_rollover_exp = datetime.now(timezone.utc) + timedelta(days=31)
-
-        balance.sub_tokens = tokens
-
-        total = (
-            balance.free_tokens + balance.sub_tokens
-            + balance.sub_rollover + balance.purchased_tokens
+        # Roll over unused current sub tokens (max 1 cycle), then set the new
+        # allocation. One UPDATE: every right-hand side reads the row as it was, so
+        # a spend landing at the same moment is either counted in what rolls over or
+        # comes out of the new cycle, never lost.
+        rollover_exp = literal(
+            datetime.now(timezone.utc) + timedelta(days=31), TokenBalance.sub_rollover_exp.type,
         )
+        rolling = TokenBalance.sub_tokens > 0
+        if not await _update_wallet(session, balance, update(TokenBalance).values(
+            sub_rollover=case((rolling, TokenBalance.sub_tokens), else_=TokenBalance.sub_rollover),
+            sub_rollover_exp=case((rolling, rollover_exp), else_=TokenBalance.sub_rollover_exp),
+            sub_tokens=tokens,
+        )):
+            raise RuntimeError(f"token wallet {user_id} disappeared during a credit")
+        total = _wallet_total(balance)
 
         session.add(TokenTransaction(
             user_id=user_id,
@@ -663,12 +725,8 @@ async def grant_tokens(
         raise ValueError(f"tokens must be positive, got {tokens}")
     async with get_session() as session:
         balance = await _get_or_create_balance(session, user_id)
-        balance.purchased_tokens += tokens
-
-        total = (
-            balance.free_tokens + balance.sub_tokens
-            + balance.sub_rollover + balance.purchased_tokens
-        )
+        await _credit(session, balance, purchased_tokens=tokens)
+        total = _wallet_total(balance)
 
         session.add(TokenTransaction(
             user_id=user_id,
@@ -721,20 +779,12 @@ async def transfer_tokens(
         raise ValueError("buyer and seller must differ")
 
     buyer = await _get_or_create_balance(session, buyer_id, for_update=True)
-    buyer_total = (
-        buyer.free_tokens + buyer.sub_tokens
-        + buyer.sub_rollover + buyer.purchased_tokens
-    )
-    if buyer_total < amount:
+    debited = await _debit(session, buyer, amount, require_full=True)
+    if debited is None:
         raise InsufficientTokensError(
-            f"buyer {buyer_id} has {buyer_total:.0f}, needs {amount}"
+            f"buyer {buyer_id} has {_wallet_total(buyer):.0f}, needs {amount}"
         )
-
-    deductions = await _deduct_tokens(session, buyer, amount, reason)
-    buyer_after = (
-        buyer.free_tokens + buyer.sub_tokens
-        + buyer.sub_rollover + buyer.purchased_tokens
-    )
+    deductions, buyer_after = debited
     session.add(TokenTransaction(
         user_id=buyer_id,
         type="spend",
@@ -745,11 +795,8 @@ async def transfer_tokens(
     ))
 
     seller = await _get_or_create_balance(session, seller_id)
-    seller.purchased_tokens += creator_cut
-    seller_after = (
-        seller.free_tokens + seller.sub_tokens
-        + seller.sub_rollover + seller.purchased_tokens
-    )
+    await _credit(session, seller, purchased_tokens=creator_cut)
+    seller_after = _wallet_total(seller)
     session.add(TokenTransaction(
         user_id=seller_id,
         type="grant",

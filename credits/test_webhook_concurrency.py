@@ -26,8 +26,8 @@ from fastapi import FastAPI
 from sqlalchemy import func, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 
-from core.credits import webhooks
-from core.credits.manager import get_balance
+from core.credits import manager, webhooks
+from core.credits.manager import get_balance, try_spend
 from core.credits.models import (
     STRIPE_IDEMPOTENCY_INDEX,
     Subscription,
@@ -413,3 +413,141 @@ def test_startup_survives_existing_duplicates_and_says_so(in_real_db, caplog):
 
     assert "duplicate" in caplog.text
     assert "pi_dup" not in caplog.text  # counts only in logs
+
+
+# ── Different events on one wallet at the same moment (hm-#900) ──────────
+#
+# Every wallet change used to read the balance, change it in Python and write the
+# absolute value back, so two DIFFERENT events (not one event delivered twice, which
+# the ledger index already stops) could erase each other. Each test below holds both
+# callers right after they have read the wallet, then lets them write: the window the
+# lost update lives in. Production is SQLite, where FOR UPDATE does nothing.
+
+
+def _hold_both_after_reading_the_wallet(monkeypatch) -> None:
+    """The first wallet read of each of two tasks waits for the other; later reads (a
+    retry) pass straight through."""
+    real = manager._get_or_create_balance
+    barrier = asyncio.Barrier(2)
+    waited: set = set()
+
+    async def read(session, user_id, **kwargs):
+        balance = await real(session, user_id, **kwargs)
+        task = asyncio.current_task()
+        if task not in waited and len(waited) < 2:
+            waited.add(task)
+            await asyncio.wait_for(barrier.wait(), timeout=10)
+        return balance
+
+    monkeypatch.setattr(manager, "_get_or_create_balance", read)
+
+
+async def _seed_wallet(**buckets) -> None:
+    async with get_session() as session:
+        session.add(TokenBalance(user_id=_USER, **{
+            "free_tokens": 0, "sub_tokens": 0, "sub_rollover": 0, "purchased_tokens": 0, **buckets,
+        }))
+
+
+async def _spend(tokens: float) -> bool:
+    return await try_spend(_USER, "buyer@example.com", tokens, 0.01, "svc", "test_spend")
+
+
+async def _balance_after(tx_type: str) -> list[float]:
+    async with get_session() as session:
+        result = await session.execute(
+            select(TokenTransaction.balance_after)
+            .where(TokenTransaction.type == tx_type).order_by(TokenTransaction.id)
+        )
+        return sorted(result.scalars().all())
+
+
+def test_two_different_topups_on_one_wallet_both_land(in_real_db, monkeypatch):
+    """The ticket's done_when: two different Stripe events, one wallet, both applied."""
+    _hold_both_after_reading_the_wallet(monkeypatch)
+
+    async def scenario():
+        await _seed_wallet()
+        responses = await _deliver(_topup("pi_one"), _topup("pi_two"))
+        assert _statuses(responses) == ["topup_credited", "topup_credited"]
+        assert (await _wallet()).purchased_tokens == _TOPUP_TOKENS * 2
+        # each ledger row records the balance its own change produced
+        assert await _balance_after("purchase") == [_TOPUP_TOKENS, _TOPUP_TOKENS * 2]
+
+    in_real_db(scenario)
+
+
+def test_a_topup_and_a_refund_on_one_wallet_both_land(in_real_db, monkeypatch):
+    async def scenario():
+        await _seed_wallet()
+        await _deliver(_topup("pi_old"))
+        assert (await _wallet()).purchased_tokens == _TOPUP_TOKENS
+
+        _hold_both_after_reading_the_wallet(monkeypatch)
+        responses = await _deliver(_topup("pi_new"), _refund(pi="pi_old", refund_id="re_old"))
+        assert _statuses(responses) == ["refund", "topup_credited"]
+        assert (await _wallet()).purchased_tokens == _TOPUP_TOKENS  # +T new, -T refunded
+
+    in_real_db(scenario)
+
+
+def test_a_topup_landing_during_a_spend_is_not_erased(in_real_db, monkeypatch):
+    _hold_both_after_reading_the_wallet(monkeypatch)
+
+    async def scenario():
+        await _seed_wallet(purchased_tokens=100)
+        responses, spent = await asyncio.gather(_deliver(_topup()), _spend(30))
+        assert _statuses(responses) == ["topup_credited"]
+        assert spent is True
+        assert (await _wallet()).purchased_tokens == 100 + _TOPUP_TOKENS - 30
+        assert (await _balance_after("spend"))[0] in (70, 70 + _TOPUP_TOKENS)
+
+    in_real_db(scenario)
+
+
+def test_two_spends_cannot_both_draw_the_same_tokens(in_real_db, monkeypatch):
+    """FOR UPDATE is a no-op on SQLite, so both spenders used to see 100 and both won."""
+    _hold_both_after_reading_the_wallet(monkeypatch)
+
+    async def scenario():
+        await _seed_wallet(purchased_tokens=100)
+        results = await asyncio.gather(_spend(60), _spend(60))
+        assert sorted(results) == [False, True]
+        assert (await _wallet()).purchased_tokens == 40
+        assert await _balance_after("spend") == [40]
+
+    in_real_db(scenario)
+
+
+def test_a_renewal_landing_during_a_spend_keeps_both(in_real_db, monkeypatch):
+    _fake_stripe_subscription(monkeypatch)
+    _hold_both_after_reading_the_wallet(monkeypatch)
+
+    async def scenario():
+        async with get_session() as session:
+            session.add(Subscription(
+                user_id=_USER, tier="starter", stripe_sub_id="sub_race",
+                stripe_cust_id="cus_race", status="active", tokens_per_cycle=950,
+            ))
+        await _seed_wallet(sub_tokens=100)
+        responses, spent = await asyncio.gather(_deliver(_invoice()), _spend(30))
+        assert _statuses(responses) == ["subscription_renewed"]
+        assert spent is True
+        wallet = await _wallet()
+        # 100 left over rolls over, the spend comes out of it first, the new cycle is whole
+        assert (wallet.sub_tokens, wallet.sub_rollover) == (950, 70)
+
+    in_real_db(scenario)
+
+
+def test_two_spends_cannot_both_fit_under_the_monthly_cap(in_real_db, monkeypatch):
+    _hold_both_after_reading_the_wallet(monkeypatch)
+
+    async def scenario():
+        await _seed_wallet(purchased_tokens=1000, monthly_cap_tokens=20)
+        results = await asyncio.gather(_spend(15), _spend(15))
+        assert sorted(results) == [False, True]
+        wallet = await _wallet()
+        assert (wallet.purchased_tokens, wallet.cap_spent_tokens) == (985, 15)
+
+    in_real_db(scenario)
