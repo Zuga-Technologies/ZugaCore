@@ -17,14 +17,14 @@ a hook with register_deletion_hook(). See ZugaPlatform app/account_cleanup.py.
 
 SQL templates: `{col}` means "this column holds one of the person's keys".
 `:tomb` is a random marker, new for every deletion and not derived from the
-person. Steps run in order.
+person; `:id` and `:email` are theirs. Steps run in order.
 """
 
 import logging
 import re
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from sqlalchemy import text
 
@@ -37,6 +37,8 @@ class Person:
     email: str
     #: SuperTokens ids. Often two: a password sign-in and a Google one for the same email.
     sign_in_ids: tuple[str, ...] = ()
+    #: Stands in for the person on rows and files other people still use.
+    tomb: str = field(default_factory=lambda: f"deleted-{uuid.uuid4().hex[:12]}")
 
     @property
     def keys(self) -> tuple[str, ...]:
@@ -64,6 +66,12 @@ _CREATION_IS_MINE_ALONE = (
     "AND id NOT IN (SELECT creation_id FROM forge_installs WHERE NOT {user_id})"
 )
 _GONE_CREATIONS = f"SELECT id FROM forge_creations WHERE {_CREATION_IS_MINE_ALONE}"
+
+#: An audio project somebody else is on is their work too, so it stays.
+_SHARED_AUDIO = "SELECT project_id FROM audio_project_members WHERE NOT {user_id}"
+#: File paths in it carry the person's email (data/uploads/<email>/...). The files
+#: cleaner moves those files to the marker's folder; this makes the paths follow.
+_WITHOUT_NAME = "REPLACE(REPLACE({0}, :email, :tomb), :id, :tomb)".format
 
 #: Money a player really paid, and its refunds, stay. Everything else in the
 #: ledger (streaks, achievements, spending) is play history.
@@ -97,18 +105,30 @@ STEPS: tuple[Step, ...] = (
         for t in ("forge_files", "forge_runtimes", "forge_states", "forge_reviews")
     ),
     Step("forge_creations", _CREATION_IS_MINE_ALONE),
-    # auto_improve bills the owner on a schedule, so it has to stop too.
-    Step("forge_creations", "{creator_id}", set="creator_id = :tomb, auto_improve = 0"),
+    # auto_improve bills the owner on a schedule, and a price would pay nobody: both stop.
+    Step("forge_creations", "{creator_id}", set="creator_id = :tomb, auto_improve = 0, price_tokens = 0"),
     Step("forge_installs"),
     Step("forge_reviews"),
     Step("forge_states"),
     Step("forge_taste_profiles"),
     # ── Shared rows: other people use them, so only the person comes off ──
+    Step("audio_projects", f"{{user_id}} AND id NOT IN ({_SHARED_AUDIO})"),
+    Step("audio_projects", set="user_id = :tomb"),
+    Step("ai_generation_jobs", "{user_id} AND COALESCE(project_id, 0) NOT IN (SELECT id FROM audio_projects)"),
+    Step("ai_generation_jobs", set=f"user_id = :tomb, output_path = {_WITHOUT_NAME('output_path')}"),
+    *(
+        Step(
+            t,
+            "INSTR(timeline_json, :email) > 0 OR INSTR(timeline_json, :id) > 0",
+            set=f"timeline_json = {_WITHOUT_NAME('timeline_json')}",
+        )
+        for t in ("audio_project_data", "audio_project_versions")
+    ),
     Step("audio_comments", "{author}", set="author = :tomb"),
     Step("audio_comment_replies", "{author}", set="author = :tomb"),
     Step("audio_project_versions", "{created_by}", set="created_by = :tomb"),
     Step("audio_project_members", "{added_by}", set="added_by = :tomb"),
-    Step("audio_project_members"),
+    Step("audio_project_members", set="user_id = :tomb"),  # this is what lets the others open the files
     Step("audio_region_locks", "{owner}"),
     Step("zugadata_cell_change", "{written_by_user_id}", set="written_by_user_id = NULL"),
     # The course catalogue is shared. The pointer to the person's copy is cleared
@@ -148,6 +168,9 @@ STEPS: tuple[Step, ...] = (
     Step("ludus_milestone_claim", "{user_id}", set="user_id = :tomb"),
     Step("ludus_learned_exe", "{last_user}", set="last_user = :tomb"),
     Step("unit_events", "{user_id}", set="user_id = NULL"),
+    # ── Copies inside Zugabot: a 'purge' row is the order to delete them, so it stays (see KEEP) ──
+    Step("ludus_usage_events", "{user_id} AND event_type <> 'purge'"),
+    Step("spiritus_zugabot_outbox", "{user_id} AND event_type <> 'purge'"),
     # ── Keyed by something other than user_id ────────────────────────────
     Step("team_identity", "{user_id} OR {google_email}"),
     Step("ludus_waitlist", "{email}"),
@@ -174,7 +197,7 @@ STEPS: tuple[Step, ...] = (
             "spiritus_personality", "spiritus_push_subscriptions", "spiritus_user_badges",
             "spiritus_user_insights", "spiritus_user_settings", "spiritus_user_xp",
             "spiritus_weekly_narratives", "spiritus_weekly_quests", "spiritus_xp_transactions",
-            "spiritus_zugabot_outbox", "therapist_session_notes",
+            "therapist_session_notes",
             # Health
             "health_body_log", "health_body_read_key", "health_daily_quest", "health_floor_ask",
             "health_hunter_goal", "health_hunter_profile", "health_hunter_stats", "health_meal",
@@ -202,11 +225,10 @@ STEPS: tuple[Step, ...] = (
             "ludus_pet_element_week", "ludus_pet_move", "ludus_pet_move_chip",
             "ludus_pet_season_result", "ludus_pet_season_stat", "ludus_pet_snapshot",
             "ludus_play_day", "ludus_playtime_session", "ludus_prestige", "ludus_session_window",
-            "ludus_steam_link", "ludus_usage_events", "ludus_user_settings",
+            "ludus_steam_link", "ludus_user_settings",
             "ludus_witness_check", "ludus_xbox_title_list",
             # Creative studios
-            "ai_generation_jobs", "audio_export_jobs", "audio_projects", "image_studio_configs",
-            "motion_projects", "video_ai_jobs", "video_characters", "video_distributions",
+            "audio_export_jobs", "image_studio_configs", "motion_projects", "video_ai_jobs", "video_characters", "video_distributions",
             "video_export_jobs", "video_postfx_jobs", "video_shots", "video_surgical_jobs",
             "video_projects",
             # Code, Data, Wingmate
@@ -246,6 +268,8 @@ KEEP: dict[str, str] = {
     # Proof. Waiting on Mike, same question.
     "compliance_acknowledgment": "proof the person accepted the terms and the age check",
     "auth_audit_event": "an organisation's own sign-in audit trail (enterprise only)",
+    "ludus_usage_events": "only 'purge' rows are left: the order for Zugabot to delete its copy",
+    "spiritus_zugabot_outbox": "only 'purge' rows are left: the order for Zugabot to delete its copy",
     # Company records. The people in them are staff acting for Zuga, not app users.
     "blog_posts": "company blog: author and approver are staff or Zugabot",
     "dimension_proposals": "telemetry definitions: who on the team proposed or decided",
@@ -361,9 +385,11 @@ async def _run_hooks(person: Person, preview: bool, result: dict) -> None:
 
 
 def _sql(template: str, person: Person) -> tuple[str, dict[str, str]]:
-    binds = {f"k{i}": k for i, k in enumerate(person.keys)}
-    marks = ", ".join(f":{b}" for b in binds)
-    return _PLACEHOLDER.sub(rf"LOWER(CAST(\1 AS TEXT)) IN ({marks})", template), binds
+    keys = {f"k{i}": k for i, k in enumerate(person.keys)}
+    marks = ", ".join(f":{b}" for b in keys)
+    sql = _PLACEHOLDER.sub(rf"LOWER(CAST(\1 AS TEXT)) IN ({marks})", template)
+    named = {**keys, "id": person.id, "email": person.email, "tomb": person.tomb}
+    return sql, {b: v for b, v in named.items() if re.search(rf":{b}\b", sql)}
 
 
 async def _read_schema(session) -> dict[str, list[str]]:
@@ -376,36 +402,46 @@ async def _read_schema(session) -> dict[str, list[str]]:
     return await (await session.connection()).run_sync(_read)
 
 
-async def _count(session, table: str, template: str, person: Person) -> int:
-    where, binds = _sql(template, person)
-    return (await session.execute(text(f"SELECT COUNT(*) FROM {table} WHERE {where}"), binds)).scalar_one()
+async def _apply_rules(session, person: Person, result: dict) -> None:
+    """Run every step, then look again. Fills `result`; the caller commits or rolls back."""
+    schema = await _read_schema(session)
+    result["missing_tables"] = sorted({s.table for s in STEPS} - schema.keys() - OPTIONAL)
+
+    todo = [s for s in STEPS if s.table in schema]
+    while todo:
+        # A foreign key can refuse a row until a later step has removed what
+        # points at it, so refused steps get another turn while others succeed.
+        refused: list[tuple[Step, Exception]] = []
+        for step in todo:
+            verb = f"DELETE FROM {step.table}" if step.set is None else f"UPDATE {step.table} SET {step.set}"
+            sql, binds = _sql(f"{verb} WHERE {step.where}", person)
+            try:
+                rows = (await session.execute(text(sql), binds)).rowcount
+            except Exception as exc:
+                refused.append((step, exc))
+                continue
+            if rows > 0:
+                bucket = result["related_rows_deleted" if step.set is None else "rows_unlinked"]
+                bucket[step.table] = bucket.get(step.table, 0) + rows
+        if len(refused) == len(todo):
+            for step, exc in refused:
+                result["failed"][step.table] = f"{type(exc).__name__}: {getattr(exc, 'orig', exc)}"
+            break
+        todo = [step for step, _ in refused]
+
+    # Every person column again: on the keep list, or a gap in the rules.
+    for table, cols in schema.items():
+        for col in filter(PERSON_COLUMN.search, cols):
+            if table == "users":
+                continue
+            sql, binds = _sql(f"SELECT COUNT(*) FROM {table} WHERE {{{col}}}", person)
+            if n := (await session.execute(text(sql), binds)).scalar_one():
+                on_purpose = table in KEEP or f"{table}.{col}" in KEEP
+                result["kept" if on_purpose else "left_behind"][f"{table}.{col}"] = n
 
 
-async def preview_person_data(person: Person) -> dict:
-    """What delete_person_data() would do, counted, changing nothing."""
-    from core.database.session import get_session
-
-    result: dict = {"rows_to_delete": {}, "rows_to_unlink": {}, "outside_database": {}, "failed": {}}
-    async with get_session() as session:
-        schema = await _read_schema(session)
-        for step in STEPS:
-            if step.table in schema and (n := await _count(session, step.table, step.where, person)):
-                bucket = result["rows_to_unlink" if step.set else "rows_to_delete"]
-                bucket[step.table] = bucket.get(step.table, 0) + n
-    await _run_hooks(person, True, result)
-    return result
-
-
-async def delete_person_data(person: Person) -> dict:
-    """Delete or unlink everything that points at `person`, then delete the users row.
-
-    Nothing fails silently: a rule that errors is in `failed`, and then the users
-    row STAYS so the deletion can be run again (every step is safe to repeat).
-    `complete` is True only when nothing failed and nothing was left behind.
-    """
-    from core.database.session import get_session
-
-    result: dict = {
+def _empty_result() -> dict:
+    return {
         "related_rows_deleted": {},
         "rows_unlinked": {},
         "outside_database": {},
@@ -416,66 +452,60 @@ async def delete_person_data(person: Person) -> dict:
         "app_user_deleted": False,
         "complete": False,
     }
-    # Before the rows go: some cleaners read them to find the person's files.
-    await _run_hooks(person, False, result)
 
+
+async def preview_person_data(person: Person) -> dict:
+    """What delete_person_data() would do: the same steps, then rolled back. Changes nothing."""
+    from core.database.session import get_session
+
+    result = _empty_result()
+    await _run_hooks(person, True, result)
     async with get_session() as session:
-        schema = await _read_schema(session)
-        result["missing_tables"] = sorted({s.table for s in STEPS} - schema.keys() - OPTIONAL)
+        try:
+            await _apply_rules(session, person, result)
+        finally:
+            await session.rollback()
+    return result
+
+
+async def delete_person_data(person: Person, delete_sign_ins: Callable[[], Awaitable[None]] | None = None) -> dict:
+    """Delete or unlink everything that points at `person`, then their sign-ins and users row.
+
+    Nothing fails silently, and every stage waits for the one before, because the
+    later ones hold what a second try needs: the rows name the person's files, and
+    the sign-ins name rows saved under them. So when something is in `failed` or
+    `left_behind`, the users row and sign-ins STAY and the same call can be made
+    again. `complete` is True only when everything is gone.
+    """
+    from core.database.session import get_session
+
+    result = _empty_result()
+    await _run_hooks(person, False, result)
+    if not result["failed"]:
+        async with get_session() as session:
+            await _apply_rules(session, person, result)
         if result["missing_tables"]:
             logger.warning(
                 "Account deletion: on the list but not in this database "
                 "(renamed? then the new name needs a rule): %s",
                 ", ".join(result["missing_tables"]),
             )
-
-        tomb = f"deleted-{uuid.uuid4().hex[:12]}"
-        todo = [s for s in STEPS if s.table in schema]
-        while todo:
-            # A foreign key can refuse a row until a later step has removed what
-            # points at it, so refused steps get another turn while others succeed.
-            refused: list[tuple[Step, Exception]] = []
-            for step in todo:
-                where, binds = _sql(step.where, person)
-                if step.set is None:
-                    sql, bucket = f"DELETE FROM {step.table} WHERE {where}", result["related_rows_deleted"]
-                else:
-                    sql, bucket = f"UPDATE {step.table} SET {step.set} WHERE {where}", result["rows_unlinked"]
-                    if ":tomb" in step.set:
-                        binds["tomb"] = tomb
-                try:
-                    rows = (await session.execute(text(sql), binds)).rowcount
-                except Exception as exc:
-                    refused.append((step, exc))
-                    continue
-                if rows > 0:
-                    bucket[step.table] = bucket.get(step.table, 0) + rows
-            if len(refused) == len(todo):
-                for step, exc in refused:
-                    result["failed"][step.table] = f"{type(exc).__name__}: {getattr(exc, 'orig', exc)}"
-                break
-            todo = [step for step, _ in refused]
-
-        # Look again, in every person column: on the keep list, or a gap in the rules.
-        for table, cols in schema.items():
-            for col in filter(PERSON_COLUMN.search, cols):
-                if table != "users" and (n := await _count(session, table, f"{{{col}}}", person)):
-                    on_purpose = table in KEEP or f"{table}.{col}" in KEEP
-                    result["kept" if on_purpose else "left_behind"][f"{table}.{col}"] = n
-
-        if not result["failed"]:
-            try:
+    if not result["failed"] and not result["left_behind"] and delete_sign_ins:
+        try:
+            await delete_sign_ins()
+        except Exception as exc:
+            result["failed"]["sign_ins"] = f"{type(exc).__name__}: {exc}"
+    if not result["failed"] and not result["left_behind"]:
+        try:
+            async with get_session() as session:
                 await session.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": person.id})
-                result["app_user_deleted"] = True
-            except Exception as exc:  # a new table with a foreign key to users and no rule here
-                result["failed"]["users"] = f"{type(exc).__name__}: {getattr(exc, 'orig', exc)}"
+            result["app_user_deleted"] = result["complete"] = True
+        except Exception as exc:  # a new table with a foreign key to users and no rule here
+            result["failed"]["users"] = f"{type(exc).__name__}: {getattr(exc, 'orig', exc)}"
 
-    if result["failed"]:
-        logger.error("Account deletion NOT finished for user %s, run it again: %s", person.id, result["failed"])
-    elif result["left_behind"]:
+    if not result["complete"]:
         logger.error(
-            "Account deletion left rows of user %s behind, auth/account_deletion.py needs a rule: %s",
-            person.id, result["left_behind"],
+            "Account deletion NOT finished for user %s, run it again. Failed: %s. No rule for: %s",
+            person.id, result["failed"], result["left_behind"],
         )
-    result["complete"] = result["app_user_deleted"] and not result["left_behind"]
     return result

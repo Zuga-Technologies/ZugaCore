@@ -1174,14 +1174,15 @@ async def find_sign_ins(record) -> list[str]:
 async def _hard_delete_user(record) -> dict:
     """Hard-delete a user from SuperTokens Core, the app DB and everything a hook covers.
 
-    Order: revoke sessions, delete from SuperTokens, then
-    account_deletion.delete_person_data() (files, rows, and the users row last).
-    There is no soft delete. If any part of the data fails, the users row stays
-    and the manifest says so in `failed`, so the same call can be made again.
+    Order: revoke sessions, then account_deletion.delete_person_data(): files,
+    rows, sign-ins, and the users row last. There is no soft delete. If any part
+    fails, the sign-ins and users row stay and the manifest says so in `failed`,
+    so the same call can be made again.
 
     Returns a manifest of exactly what was removed, kept and missed.
     """
     from core.auth.account_deletion import Person, delete_person_data
+    from core.auth.repository import _parse_allowed_emails
 
     manifest: dict = {
         "email": record.email,
@@ -1190,6 +1191,8 @@ async def _hard_delete_user(record) -> dict:
         "sessions_revoked": False,
         "supertokens_deleted": False,
         "sign_ins_deleted": 0,
+        # ALLOWED_EMAILS gives every address on it an empty account at each restart.
+        "still_on_allowed_list": record.email.lower() in _parse_allowed_emails(),
     }
 
     try:
@@ -1198,35 +1201,25 @@ async def _hard_delete_user(record) -> dict:
         logger.error("Failed to look up sign-ins for %s: %s", record.email, exc)
         raise HTTPException(status_code=502, detail=f"SuperTokens lookup failed: {exc}. Nothing was deleted.")
 
-    # 1. Revoke active sessions first — kicks any open logins BEFORE we pull
-    #    the auth credential out from under them.
+    # Kick any open logins first, so nothing new is written while we delete.
     for sign_in in sign_ins:
-        from supertokens_python.asyncio import delete_user as st_delete_user
-
         try:
             await revoke_all_sessions_for_user(sign_in)
             manifest["sessions_revoked"] = True
         except Exception as exc:
             logger.warning("Failed to revoke sessions for %s: %s", record.email, exc)
 
-        # 2. Delete from SuperTokens Core. This wipes credentials + third-party
-        #    linkages in the ST DB. Uses the SDK's delete_user, not a raw REST
-        #    call, so we inherit ST's own cleanup logic.
-        try:
-            await st_delete_user(sign_in)
-            manifest["supertokens_deleted"] = True
-            manifest["sign_ins_deleted"] += 1
-        except Exception as exc:
-            manifest["supertokens_deleted"] = False
-            logger.error("Failed to delete SuperTokens user %s: %s", record.email, exc)
-            raise HTTPException(
-                status_code=502,
-                detail=f"SuperTokens delete failed: {exc}. App user NOT deleted.",
-            )
+    async def delete_sign_ins() -> None:
+        # The SDK's delete_user, not a raw REST call, so we inherit ST's own cleanup.
+        from supertokens_python.asyncio import delete_user as st_delete_user
 
-    # 3. Everything else, by the written rules in account_deletion.py.
+        for sign_in in sign_ins:
+            await st_delete_user(sign_in)
+            manifest["sign_ins_deleted"] += 1
+        manifest["supertokens_deleted"] = bool(sign_ins)
+
     manifest.update(await delete_person_data(
-        Person(record.id, record.email, tuple(sign_ins))
+        Person(record.id, record.email, tuple(sign_ins)), delete_sign_ins
     ))
     return manifest
 
@@ -1316,12 +1309,10 @@ async def delete_own_account(
         "SELF DELETE: user %s (id=%s, st_id=%s) deleted own account. Manifest: %s",
         record.email, record.id, record.supertokens_user_id, manifest,
     )
-    if manifest["failed"]:
-        # Their login is already gone, so they cannot retry this themselves. An
-        # admin finishes it: the users row is still there for the admin delete.
+    if not manifest["complete"]:
         raise HTTPException(
             status_code=500,
-            detail="Your login is gone, but some of your data could not be deleted. "
-            "Please contact us and we will finish it.",
+            detail="Some of your data could not be deleted yet, so your account is still here. "
+            "Please sign in and try again, or contact us.",
         )
-    return {"status": "ok" if manifest["complete"] else "incomplete", "deleted": manifest}
+    return {"status": "ok", "deleted": manifest}

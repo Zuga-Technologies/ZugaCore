@@ -107,6 +107,8 @@ def test_a_table_nobody_listed_is_reported(sql, caplog):
     assert result["left_behind"] == {"brand_new_diary.author": 1}
     assert not result["complete"]
     assert "brand_new_diary" in caplog.text
+    # The account stays, so it can be finished once the table has a rule.
+    assert sql(f"SELECT COUNT(*) FROM users WHERE id = '{UID}'") == [(1,)]
 
 
 def test_shared_rows_stay_without_the_person(sql):
@@ -130,20 +132,56 @@ def test_shared_rows_stay_without_the_person(sql):
 
 def test_a_published_or_installed_app_stays_and_a_private_one_goes(sql):
     sql(
-        "CREATE TABLE forge_creations (id TEXT, creator_id TEXT, visibility TEXT, auto_improve INT)",
+        "CREATE TABLE forge_creations (id TEXT, creator_id TEXT, visibility TEXT, auto_improve INT, price_tokens INT)",
         "CREATE TABLE forge_installs (creation_id TEXT, user_id TEXT)",
         "CREATE TABLE forge_secrets (creation_id TEXT)",
         "CREATE TABLE forge_files (creation_id TEXT)",
-        f"INSERT INTO forge_creations VALUES ('pub','{UID}','public',1), ('used','{UID}','private',1),"
-        f" ('mine','{UID}','private',1), ('theirs','{OTHER}','private',1)",
+        f"INSERT INTO forge_creations VALUES ('pub','{UID}','public',1,5), ('used','{UID}','private',1,5),"
+        f" ('mine','{UID}','private',1,5), ('theirs','{OTHER}','private',1,5)",
         f"INSERT INTO forge_installs VALUES ('used','{OTHER}'), ('mine','{UID}')",
         "INSERT INTO forge_secrets VALUES ('pub'), ('mine'), ('theirs')",
         "INSERT INTO forge_files VALUES ('pub'), ('mine'), ('theirs')",
     )
     assert delete(sql)["complete"]
-    assert sql("SELECT id, auto_improve FROM forge_creations ORDER BY id") == [("pub", 0), ("theirs", 1), ("used", 0)]
+    assert sql("SELECT id, auto_improve, price_tokens FROM forge_creations ORDER BY id") == [
+        ("pub", 0, 0), ("theirs", 1, 5), ("used", 0, 0)]
     assert sql("SELECT creation_id FROM forge_secrets") == [("theirs",)]
     assert sql("SELECT creation_id FROM forge_files ORDER BY 1") == [("pub",), ("theirs",)]
+
+
+def test_an_audio_project_others_are_on_stays_and_still_opens(sql):
+    me, mate = "gone@example.com", "mate@example.com"
+    path = "/api/audio/files/uploads/{}/c.wav"
+    sql(
+        "PRAGMA foreign_keys=ON",
+        "CREATE TABLE audio_projects (id INTEGER PRIMARY KEY, user_id TEXT)",
+        *(f"CREATE TABLE {t} (project_id INT REFERENCES audio_projects(id) ON DELETE CASCADE, {c})" for t, c in (
+            ("audio_project_members", "user_id TEXT, added_by TEXT"),
+            ("audio_project_data", "timeline_json TEXT"),
+            ("ai_generation_jobs", "user_id TEXT, output_path TEXT"))),
+        # 1: mine, shared. 2: mine alone. 3: theirs, I am on it.
+        f"INSERT INTO audio_projects VALUES (1,'{me}'), (2,'{me}'), (3,'{mate}')",
+        f"INSERT INTO audio_project_members VALUES (1,'{mate}','{me}'), (3,'{me}','{mate}')",
+        *(f"INSERT INTO audio_project_data VALUES ({i}, '{path.format(me)}')" for i in (1, 2, 3)),
+        *(f"INSERT INTO ai_generation_jobs VALUES ({i}, '{me}', 'data/score/{me}/7.wav')" for i in (1, 2, 3)),
+        f"INSERT INTO ai_generation_jobs VALUES (1, '{mate}', 'data/score/{mate}/8.wav')",
+    )
+    person = ad.Person(UID, me, ())
+    assert sql.loop.run_until_complete(ad.delete_person_data(person))["complete"]
+    t = person.tomb
+    assert sql("SELECT id, user_id FROM audio_projects ORDER BY id") == [(1, t), (3, mate)]
+    assert sql("SELECT project_id, user_id, added_by FROM audio_project_members ORDER BY 1") == [(1, mate, t), (3, t, mate)]
+    assert sql("SELECT timeline_json FROM audio_project_data") == [(path.format(t),)] * 2
+    assert sql("SELECT project_id, user_id, output_path FROM ai_generation_jobs ORDER BY 1, 2") == [
+        (1, t, f"data/score/{t}/7.wav"), (1, mate, f"data/score/{mate}/8.wav"), (3, t, f"data/score/{t}/7.wav")]
+
+
+def test_the_order_for_zugabot_to_delete_its_copy_stays(sql):
+    sql("CREATE TABLE ludus_usage_events (user_id TEXT, event_type TEXT)",
+        f"INSERT INTO ludus_usage_events VALUES ('{UID}','session_start'), ('{UID}','purge'), ('{OTHER}','session_start')")
+    result = delete(sql)
+    assert result["complete"] and result["kept"] == {"ludus_usage_events.user_id": 1}
+    assert sql("SELECT user_id, event_type FROM ludus_usage_events ORDER BY 2") == [(UID, "purge"), (OTHER, "session_start")]
 
 
 def test_real_money_rows_are_kept_and_named(sql):
@@ -159,7 +197,8 @@ def test_real_money_rows_are_kept_and_named(sql):
 
 
 def test_preview_counts_and_changes_nothing(sql):
-    sql("CREATE TABLE mood_entries (user_id TEXT)", f"INSERT INTO mood_entries VALUES ('{UID}')")
+    sql("CREATE TABLE mood_entries (user_id TEXT)", f"INSERT INTO mood_entries VALUES ('{UID}')",
+        "CREATE TABLE gamer_payment_event (user_id TEXT)", f"INSERT INTO gamer_payment_event VALUES ('{UID}')")
     seen = []
 
     async def hook(person, preview):
@@ -168,19 +207,30 @@ def test_preview_counts_and_changes_nothing(sql):
 
     ad.register_deletion_hook("files", hook)
     result = sql.loop.run_until_complete(ad.preview_person_data(GONE))
-    assert result["rows_to_delete"] == {"mood_entries": 1}
+    assert result["related_rows_deleted"] == {"mood_entries": 1}
+    assert result["kept"] == {"gamer_payment_event.user_id": 1}
+    assert not result["app_user_deleted"]
     assert result["outside_database"] == {"files": {"files": 3}}
     assert seen == [True]
     assert sql("SELECT COUNT(*) FROM mood_entries") == [(1,)]
 
 
-def test_a_cleaner_that_fails_keeps_the_account_retryable(sql):
+def test_a_cleaner_that_fails_leaves_everything_the_second_try_needs(sql):
+    sql("CREATE TABLE video_projects (user_id TEXT)", f"INSERT INTO video_projects VALUES ('{UID}')")
+    broken = [True]
+
     async def hook(person, preview):
-        raise OSError("disk")
+        if broken[0]:
+            raise OSError("disk")
+        return {"files": 1}
 
     ad.register_deletion_hook("files", hook)
     result = delete(sql)
     assert result["failed"] == {"files": "OSError: disk"} and not result["app_user_deleted"]
+    assert sql("SELECT COUNT(*) FROM video_projects") == [(1,)]  # the rows that name the files
+    broken[0] = False
+    assert delete(sql)["complete"]
+    assert sql("SELECT COUNT(*) FROM video_projects") == [(0,)]
 
 
 def test_email_links_are_forgotten(db, tmp_path, monkeypatch):
@@ -222,16 +272,19 @@ def sign_in_server(monkeypatch):
     import supertokens_python
     import supertokens_python.asyncio as st
 
-    deleted, revoked = [], []
+    deleted, revoked, down = [], [], []
 
     def account(i):
         return SimpleNamespace(id=i, login_methods=[SimpleNamespace(
             recipe_user_id=SimpleNamespace(get_as_string=lambda: i))])
 
     async def listing(tenant, info, *a, **k):
-        return [account("google-id"), account("password-id")] if info.email == "gone@example.com" else []
+        ids = [i for i in ("google-id", "password-id") if i not in deleted]
+        return [account(i) for i in ids] if info.email == "gone@example.com" else []
 
     async def delete_user(i, *a, **k):
+        if i in down:
+            raise ConnectionError("core down")
         deleted.append(i)
 
     async def revoke(i, *a, **k):
@@ -241,7 +294,7 @@ def sign_in_server(monkeypatch):
     monkeypatch.setattr(st, "list_users_by_account_info", listing)
     monkeypatch.setattr(st, "delete_user", delete_user)
     monkeypatch.setattr(routes, "revoke_all_sessions_for_user", revoke)
-    return SimpleNamespace(deleted=deleted, revoked=revoked)
+    return SimpleNamespace(deleted=deleted, revoked=revoked, down=down)
 
 
 def test_self_delete_removes_every_sign_in_and_rows_saved_under_either(sql, sign_in_server):
@@ -258,15 +311,39 @@ def test_self_delete_removes_every_sign_in_and_rows_saved_under_either(sql, sign
     assert sql("SELECT user_id FROM gamer_cosmetic_unlock") == [("u2",)]
 
 
-def test_self_delete_says_so_when_data_is_left(sql, sign_in_server):
-    async def hook(person, preview):
-        raise OSError("disk")
+def test_self_delete_that_fails_can_be_tried_again_and_still_knows_every_sign_in(sql, sign_in_server):
+    broken, asked = [True], []
 
-    ad.register_deletion_hook("files", hook)
-    res = _client(SimpleNamespace(id=UID, email=EMAIL)).request(
-        "DELETE", "/api/auth/users/me", json={"confirm": EMAIL})
-    assert res.status_code == 500
-    assert "could not be deleted" in res.json()["detail"]
+    async def vendor(person, preview):
+        asked.append(set(person.sign_in_ids))
+        if broken[0]:
+            raise OSError("vendor down")
+        return {}
+
+    ad.register_deletion_hook("voice_clones", vendor)
+    client = _client(SimpleNamespace(id=UID, email=EMAIL))
+
+    def call():
+        return client.request("DELETE", "/api/auth/users/me", json={"confirm": EMAIL})
+
+    res = call()
+    assert res.status_code == 500 and "could not be deleted" in res.json()["detail"]
+    assert sign_in_server.deleted == []  # they can still sign in and press it again
+    broken[0] = False
+    sign_in_server.down.append("password-id")  # now the sign-in server fails half way
+    assert call().status_code == 500
+    assert sql(f"SELECT COUNT(*) FROM users WHERE id = '{UID}'") == [(1,)]
+    sign_in_server.down.clear()
+    assert call().status_code == 200
+    assert asked[0] == asked[1] == {"google-id", "password-id"}
+    assert sorted(sign_in_server.deleted) == ["google-id", "password-id"]
+    assert sql(f"SELECT COUNT(*) FROM users WHERE id = '{UID}'") == [(0,)]
+
+
+def test_the_result_says_when_the_allowed_list_would_bring_them_back(sql, sign_in_server, monkeypatch):
+    monkeypatch.setenv("ALLOWED_EMAILS", "a@example.com:admin,gone@example.com")
+    res = _client(None).post("/api/auth/admin/delete-user", json={"email": EMAIL, "confirm": EMAIL})
+    assert res.json()["status"] == "ok" and res.json()["deleted"]["still_on_allowed_list"] is True
 
 
 def test_admin_delete_returns_incomplete_with_the_reason(sql, sign_in_server):
