@@ -93,7 +93,7 @@ def _refund(pi: str = "pi_race", refund_id: str = "re_race") -> dict:
         "payment_intent": pi,
         "amount": 1000,
         "amount_refunded": 1000,
-        "refunds": {"data": [{"id": refund_id}]},
+        "refunds": {"data": [{"id": refund_id, "amount": 1000}]},
     })
 
 

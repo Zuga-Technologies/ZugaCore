@@ -556,27 +556,63 @@ async def _claw_back_for_charge(charge: dict, refund_fraction: float, idempotenc
     }
 
 
-async def _handle_charge_refunded(charge: dict) -> dict:
-    """Handle charge.refunded — deduct tokens proportional to refund amount.
+def _charge_refunds(charge: dict) -> list:
+    """Every refund on a charge, newest first.
 
-    Stripe fires this for partial AND full refunds. We compute the refund
-    fraction from amount_refunded/amount and deduct that share of the
-    originally-credited tokens. Floors at zero in the manager — already-spent
-    tokens aren't recovered (standard digital-goods policy).
+    The charge in the event carries the list only on old API versions, and then at most
+    ten of them; when it is missing, cut short, or has a refund with no amount, ask Stripe.
+    A Stripe failure surfaces as a 500 so Stripe redelivers the event.
+    """
+    listed = charge.get("refunds") or {}
+    data = _field(listed, "data") or []
+    complete = (
+        data
+        and not _field(listed, "has_more")
+        and all(_field(r, "id") and isinstance(_field(r, "amount"), int) for r in data)
+    )
+    if complete:
+        return list(data)
+    if not charge.get("id"):
+        return []
+    _init_stripe()
+    return list(stripe.Refund.list(charge=charge["id"], limit=100).auto_paging_iter())
+
+
+async def _handle_charge_refunded(charge: dict) -> dict:
+    """Handle charge.refunded — deduct tokens for each refund's own share.
+
+    Stripe fires this for partial AND full refunds, but charge.amount_refunded is the
+    running total, so it cannot say how much THIS refund was: the second of two
+    partial refunds read that total again and took the first one's share twice. Each
+    refund is clawed back on its own id and its own amount (a share of the originally
+    credited tokens), and one already clawed back is skipped. So the event may be
+    redelivered, or arrive after a later refund's event, and the total stays exact.
+    Floors at zero in the manager — already-spent tokens aren't recovered
+    (standard digital-goods policy).
     """
     amount = charge.get("amount", 0) or 0
     amount_refunded = charge.get("amount_refunded", 0) or 0
     if amount <= 0 or amount_refunded <= 0:
         return {"status": "ignored", "reason": "no refund amount"}
 
-    refund_fraction = amount_refunded / amount
+    results = []
+    for refund in _charge_refunds(charge):
+        if _field(refund, "status") in ("failed", "canceled"):
+            continue  # no money went back, so no tokens come back
+        results.append(await _claw_back_for_charge(
+            charge, _field(refund, "amount") / amount, _field(refund, "id"), reason="refund",
+        ))
 
-    # Each refund object has a unique id — use it for idempotency. Fall back
-    # to a derived key if the refunds list is missing (very old API versions).
-    refunds_list = (charge.get("refunds") or {}).get("data", [])
-    refund_id = refunds_list[0]["id"] if refunds_list else f"refund_{charge.get('id', 'unknown')}"
-
-    return await _claw_back_for_charge(charge, refund_fraction, refund_id, reason="refund")
+    clawed = [r for r in results if r["status"] == "refund"]
+    if clawed:
+        return {
+            "status": "refund",
+            "user_id": clawed[0]["user_id"],
+            "tokens_clawed_back": sum(r["tokens_clawed_back"] for r in clawed),
+        }
+    if not results:
+        return {"status": "ignored", "reason": "no refund to claw back"}
+    return next((r for r in results if r["status"] == "already_processed"), results[0])
 
 
 async def _handle_charge_dispute_created(dispute: dict) -> dict:
