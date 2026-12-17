@@ -25,6 +25,7 @@ from sqlalchemy import select
 
 from core.credits import webhooks
 from core.credits.routes import router
+from core.credits.stripe_service import SUBSCRIPTION_TIERS
 from core.credits.test_webhooks import _WEBHOOK_SECRET, _sign_stripe_payload
 
 _USER = "u1"
@@ -217,3 +218,119 @@ def test_dispute_without_payment_intent_reads_the_charge(client, monkeypatch):
     body = _post(client, "charge.dispute.created",
                  {"id": "dp_2", "object": "dispute", "charge": "ch_disp_2"}, "evt_dp_2")
     assert body["status"] == "dispute", body
+
+
+# ── which invoices renew a cycle, and at which tier (hm-#1194) ───────────
+
+_PRICES = {
+    "STRIPE_PRICE_SUB_STARTER": "price_starter_t",
+    "STRIPE_PRICE_SUB_PLUS": "price_plus_t",
+    "STRIPE_PRICE_SUB_POWER": "price_power_t",
+}
+
+
+@pytest.fixture
+def prices(monkeypatch):
+    for name, value in _PRICES.items():
+        monkeypatch.setenv(name, value)
+
+
+def _subscribe(client, sub_id, tier="starter"):
+    body = _post(client, "checkout.session.completed", {
+        "id": f"cs_{sub_id}", "subscription": sub_id, "customer": "cus_x",
+        "metadata": {"user_id": _USER, "type": "subscription", "tier": tier},
+    }, f"evt_{sub_id}")
+    assert body["status"] == "subscription_activated", body
+
+
+def _renewal(sub_id, invoice_id, reason="subscription_cycle", lines=None):
+    invoice = {
+        "id": invoice_id, "billing_reason": reason,
+        "parent": {"type": "subscription_details", "subscription_details": {"subscription": sub_id}},
+    }
+    if lines is not None:
+        invoice["lines"] = {"object": "list", "data": lines}
+    return invoice
+
+
+def _row(sub_id):
+    from core.credits.models import Subscription
+    from core.database.session import get_session
+
+    async def read():
+        async with get_session() as s:
+            row = (await s.execute(select(Subscription).where(Subscription.stripe_sub_id == sub_id))).scalar_one()
+            return row.tier, row.tokens_per_cycle
+    return _run(read())
+
+
+def _new_line(price_id, proration=False):
+    """A line as API 2025-03-31 and later writes it."""
+    return {"pricing": {"type": "price_details", "price_details": {"price": price_id}},
+            "parent": {"type": "subscription_item_details",
+                       "subscription_item_details": {"proration": proration}}}
+
+
+def _old_line(price_id, proration=False):
+    """A line as older API versions write it."""
+    return {"price": {"id": price_id, "object": "price"}, "proration": proration}
+
+
+@pytest.mark.parametrize("reason", ["subscription_update", "manual", "subscription_threshold", None])
+def test_an_invoice_that_is_not_a_billing_cycle_credits_nothing(client, reason):
+    """A plan change bills a proration invoice with reason subscription_update. It used
+    to be credited as a whole new cycle, and the invoice-id dedup only stops replays."""
+    _subscribe(client, "sub_reason")
+    before = len(_run(_ledger("sub_reason")))
+    body = _post(client, "invoice.paid", _renewal("sub_reason", f"in_{reason}", reason), f"evt_{reason}")
+    assert body["status"] == "skipped", body
+    assert _run(_ledger(f"in_{reason}")) == []
+    assert len(_run(_ledger("sub_reason"))) == before
+
+
+def test_a_billing_cycle_invoice_still_renews(client):
+    _subscribe(client, "sub_cycle")
+    body = _post(client, "invoice.paid", _renewal("sub_cycle", "in_cycle"), "evt_cycle")
+    assert body["status"] == "subscription_renewed", body
+    assert _run(_ledger("in_cycle")) == [SUBSCRIPTION_TIERS["starter"]["tokens"]]
+
+
+@pytest.mark.parametrize("line", [_new_line, _old_line], ids=["new_api_line", "old_api_line"])
+def test_the_renewal_credits_the_tier_stripe_billed(client, prices, line):
+    """Downgraded in the portal: the stored row still says power, Stripe bills starter."""
+    _subscribe(client, "sub_down", tier="power")
+    body = _post(client, "invoice.paid",
+                 _renewal("sub_down", "in_down", lines=[line("price_starter_t")]), "evt_down")
+    assert body["status"] == "subscription_renewed", body
+    assert body["tokens"] == SUBSCRIPTION_TIERS["starter"]["tokens"]
+    assert _run(_ledger("in_down")) == [SUBSCRIPTION_TIERS["starter"]["tokens"]]
+    assert _row("sub_down") == ("starter", SUBSCRIPTION_TIERS["starter"]["tokens"])
+
+
+def test_proration_lines_do_not_pick_the_tier(client, prices):
+    """The renewal after a mid-cycle upgrade lists prorations for BOTH plans beside the
+    plain line for the new one. Only the plain line says what the next cycle is."""
+    _subscribe(client, "sub_up", tier="starter")
+    lines = [_new_line("price_starter_t", proration=True), _new_line("price_plus_t", proration=True),
+             _new_line("price_plus_t")]
+    body = _post(client, "invoice.paid", _renewal("sub_up", "in_up", lines=lines), "evt_up")
+    assert body["tokens"] == SUBSCRIPTION_TIERS["plus"]["tokens"], body
+    assert _row("sub_up")[0] == "plus"
+
+
+@pytest.mark.parametrize("lines", [
+    None, [], [_new_line("price_from_some_other_product")], [_new_line("price_starter_t", proration=True)],
+], ids=["no_lines", "empty", "unknown_price", "only_proration"])
+def test_without_a_known_price_the_stored_tier_is_kept(client, prices, lines):
+    _subscribe(client, "sub_keep", tier="plus")
+    body = _post(client, "invoice.paid", _renewal("sub_keep", "in_keep", lines=lines), "evt_keep")
+    assert body["tokens"] == SUBSCRIPTION_TIERS["plus"]["tokens"], body
+    assert _row("sub_keep")[0] == "plus"
+
+
+def test_without_configured_price_ids_the_stored_tier_is_kept(client, monkeypatch):
+    for name in _PRICES:
+        monkeypatch.delenv(name, raising=False)
+    _subscribe(client, "sub_noenv", tier="plus")
+    body = _post(client, "invoice.paid", _renewal("sub_noenv", "in_noenv", lines=[_new_line("")]), "evt_noenv")
+    assert body["tokens"] == SUBSCRIPTION_TIERS["plus"]["tokens"], body
