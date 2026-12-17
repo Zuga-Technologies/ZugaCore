@@ -50,6 +50,18 @@ def _get_db_path() -> str:
     return _db_path
 
 
+async def forget_email(email: str, preview: bool = False) -> int:
+    """Delete (or, for a preview, count) every link sent to this address."""
+    if _db_path is None:
+        return 0
+    async with aiosqlite.connect(_db_path) as db:
+        verb = "SELECT COUNT(*)" if preview else "DELETE"
+        cur = await db.execute(f"{verb} FROM email_tokens WHERE LOWER(email) = ?", (email.lower(),))
+        count = (await cur.fetchone())[0] if preview else cur.rowcount
+        await db.commit()
+        return count
+
+
 async def create_email_token(email: str, purpose: str) -> str:
     """Create a single-use token for the given email and purpose.
 

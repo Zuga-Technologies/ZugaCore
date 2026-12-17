@@ -1113,70 +1113,6 @@ class AdminDeleteUserRequest(BaseModel):
     confirm: str
 
 
-# Tables with a user_id column that should cascade on hard delete.
-# Missing tables are ignored (studio-specific — not every deploy has every table).
-# Keep this list explicit: new tables should opt in, not be discovered dynamically.
-_USER_DEPENDENT_TABLES: tuple[str, ...] = (
-    "chat_sessions",
-    "cloned_repos",
-    "credit_ledger",
-    "crisis_audit_log",
-    "gamer_subscription",
-    "github_connections",
-    "goal_definitions",
-    "habit_definitions",
-    "habit_insights",
-    "habit_logs",
-    "health_exercises",
-    "health_workout_splits",
-    "health_workouts",
-    "image_studio_configs",
-    "journal_entries",
-    "learn_curriculums",
-    "learn_goals",
-    "learn_notes",
-    "learn_quiz_attempts",
-    "learn_quiz_results",
-    "learn_quizzes",
-    "learn_review_cards",
-    "life_cross_studio_signals",
-    "life_daily_challenges",
-    "life_notification_log",
-    "life_notification_preferences",
-    "life_push_subscriptions",
-    "life_user_badges",
-    "life_user_insights",
-    "life_user_settings",
-    "life_user_xp",
-    "life_weekly_narratives",
-    "life_weekly_quests",
-    "life_xp_transactions",
-    "meditation_sessions",
-    "mfa_session",
-    "mood_entries",
-    "org_group_member",
-    "org_member",
-    "saml_identity",
-    "spiritus_consents",
-    "spiritus_zugabot_outbox",
-    "subscription",
-    "theme_installs",
-    "theme_overrides",
-    "theme_reviews",
-    "theme_states",
-    "therapist_session_notes",
-    "token_balance",
-    "token_transaction",
-    "user_memories",
-    "user_mfa",
-    "user_mfa_recovery_code",
-    "video_ai_jobs",
-    "video_export_jobs",
-    "video_projects",
-    "webhook_subscriptions",
-)
-
-
 @router.post("/admin/reset-user")
 async def admin_reset_user(
     body: AdminResetRequest,
@@ -1201,31 +1137,51 @@ async def admin_reset_user(
         u.role = new_role
         u.onboarding_completed = False
 
-        # Also reset ZugaLife studio onboarding if table exists
-        try:
-            from sqlalchemy import text
+        # Also reset Spiritus onboarding, where Spiritus is installed.
+        from sqlalchemy import inspect, text
+
+        conn = await session.connection()
+        if await conn.run_sync(lambda c: inspect(c).has_table("spiritus_user_settings")):
             await session.execute(
-                text("UPDATE life_user_settings SET onboarding_completed = 0 WHERE user_id = :uid"),
+                text("UPDATE spiritus_user_settings SET onboarding_completed = 0 WHERE user_id = :uid"),
                 {"uid": record.id},
             )
-        except Exception:
-            pass  # Table may not exist in non-ZugaLife deployments
 
     return {"status": "ok", "email": record.email, "role": new_role, "onboarding_reset": True}
 
 
-async def _hard_delete_user(record) -> dict:
-    """Hard-delete a user from SuperTokens Core + app DB + dependent tables.
+async def find_sign_ins(record) -> list[str]:
+    """Every SuperTokens id that signs in as this person.
 
-    Order: revoke sessions → delete from SuperTokens → cascade dependents → delete
-    app user row. Any failure before the final step leaves a recoverable state
-    (user still in app DB, just logged out). This is a hard delete — there is no
-    soft-delete column.
-
-    Returns a manifest of exactly what was removed per store/table.
+    The users row remembers one, but the same email can have two (a password and
+    Google), and an account that never finished linking remembers none.
     """
-    from sqlalchemy import text
-    from core.database.session import get_session
+    from supertokens_python import Supertokens
+    from supertokens_python.asyncio import list_users_by_account_info
+    from supertokens_python.types.base import AccountInfoInput
+
+    found = [record.supertokens_user_id] if record.supertokens_user_id else []
+    try:
+        Supertokens.get_instance()
+    except Exception:
+        return found  # sign-in server not set up (desktop app, tests): nothing to look up
+    for account in await list_users_by_account_info("public", AccountInfoInput(email=record.email.lower())):
+        found.append(account.id)
+        found += [m.recipe_user_id.get_as_string() for m in account.login_methods]
+    return list(dict.fromkeys(found))
+
+
+async def _hard_delete_user(record) -> dict:
+    """Hard-delete a user from SuperTokens Core, the app DB and everything a hook covers.
+
+    Order: revoke sessions, delete from SuperTokens, then
+    account_deletion.delete_person_data() (files, rows, and the users row last).
+    There is no soft delete. If any part of the data fails, the users row stays
+    and the manifest says so in `failed`, so the same call can be made again.
+
+    Returns a manifest of exactly what was removed, kept and missed.
+    """
+    from core.auth.account_deletion import Person, delete_person_data
 
     manifest: dict = {
         "email": record.email,
@@ -1233,17 +1189,22 @@ async def _hard_delete_user(record) -> dict:
         "supertokens_user_id": record.supertokens_user_id,
         "sessions_revoked": False,
         "supertokens_deleted": False,
-        "related_rows_deleted": {},
-        "app_user_deleted": False,
+        "sign_ins_deleted": 0,
     }
+
+    try:
+        sign_ins = await find_sign_ins(record)
+    except Exception as exc:
+        logger.error("Failed to look up sign-ins for %s: %s", record.email, exc)
+        raise HTTPException(status_code=502, detail=f"SuperTokens lookup failed: {exc}. Nothing was deleted.")
 
     # 1. Revoke active sessions first — kicks any open logins BEFORE we pull
     #    the auth credential out from under them.
-    if record.supertokens_user_id:
+    for sign_in in sign_ins:
         from supertokens_python.asyncio import delete_user as st_delete_user
 
         try:
-            await revoke_all_sessions_for_user(record.supertokens_user_id)
+            await revoke_all_sessions_for_user(sign_in)
             manifest["sessions_revoked"] = True
         except Exception as exc:
             logger.warning("Failed to revoke sessions for %s: %s", record.email, exc)
@@ -1252,38 +1213,21 @@ async def _hard_delete_user(record) -> dict:
         #    linkages in the ST DB. Uses the SDK's delete_user, not a raw REST
         #    call, so we inherit ST's own cleanup logic.
         try:
-            await st_delete_user(record.supertokens_user_id)
+            await st_delete_user(sign_in)
             manifest["supertokens_deleted"] = True
+            manifest["sign_ins_deleted"] += 1
         except Exception as exc:
+            manifest["supertokens_deleted"] = False
             logger.error("Failed to delete SuperTokens user %s: %s", record.email, exc)
             raise HTTPException(
                 status_code=502,
                 detail=f"SuperTokens delete failed: {exc}. App user NOT deleted.",
             )
 
-    # 3. Cascade dependent rows and delete the app user in a single transaction.
-    #    A per-table try/except keeps missing tables from aborting the whole
-    #    operation — studio tables only exist in deployments that use them.
-    async with get_session() as session:
-        for table in _USER_DEPENDENT_TABLES:
-            try:
-                result = await session.execute(
-                    text(f"DELETE FROM {table} WHERE user_id = :uid"),
-                    {"uid": record.id},
-                )
-                if result.rowcount:
-                    manifest["related_rows_deleted"][table] = result.rowcount
-            except Exception as exc:
-                # Table doesn't exist in this deploy, or schema mismatch — skip.
-                logger.debug("Skip cascade for %s (%s): %s", table, record.email, exc)
-
-        # 4. Finally, remove the app user row itself.
-        await session.execute(
-            text("DELETE FROM users WHERE id = :uid"),
-            {"uid": record.id},
-        )
-        manifest["app_user_deleted"] = True
-
+    # 3. Everything else, by the written rules in account_deletion.py.
+    manifest.update(await delete_person_data(
+        Person(record.id, record.email, tuple(sign_ins))
+    ))
     return manifest
 
 
@@ -1318,7 +1262,7 @@ async def admin_delete_user(
         "ADMIN DELETE: %s removed user %s (st_id=%s). Manifest: %s",
         _admin.email, email, record.supertokens_user_id, manifest,
     )
-    return {"status": "ok", "deleted": manifest}
+    return {"status": "ok" if manifest["complete"] else "incomplete", "deleted": manifest}
 
 
 class SelfDeleteRequest(BaseModel):
@@ -1332,10 +1276,11 @@ async def delete_own_account(
 ) -> dict:
     """Self-serve full account deletion (WA MHMDA / CA CMIA deletion right).
 
-    Hard-deletes the calling user's account: SuperTokens credentials, every
-    user_id-bearing row in _USER_DEPENDENT_TABLES (including spiritus_consents),
-    and the app user row. Purge is immediate — well inside the 30-day SLA the
-    privacy policy promises (WA MHMDA allows 45 days).
+    Hard-deletes the calling user's account: SuperTokens credentials, all their
+    data by the rules in auth/account_deletion.py (including spiritus_consents),
+    and the app user row. What stays, and why, is KEEP in that file. Purge is
+    immediate — well inside the 30-day SLA the privacy policy promises (WA MHMDA
+    allows 45 days).
 
     Requires body.confirm to exactly match the account email so a stray client
     call can't wipe an account. The session is revoked as part of deletion, so
@@ -1371,4 +1316,12 @@ async def delete_own_account(
         "SELF DELETE: user %s (id=%s, st_id=%s) deleted own account. Manifest: %s",
         record.email, record.id, record.supertokens_user_id, manifest,
     )
-    return {"status": "ok", "deleted": manifest}
+    if manifest["failed"]:
+        # Their login is already gone, so they cannot retry this themselves. An
+        # admin finishes it: the users row is still there for the admin delete.
+        raise HTTPException(
+            status_code=500,
+            detail="Your login is gone, but some of your data could not be deleted. "
+            "Please contact us and we will finish it.",
+        )
+    return {"status": "ok" if manifest["complete"] else "incomplete", "deleted": manifest}

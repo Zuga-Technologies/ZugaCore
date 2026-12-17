@@ -1,0 +1,481 @@
+"""What happens to a person's data when their account is deleted (hivemind #1332).
+
+THE RULE: every table that can point at a person is either in STEPS (its rows
+are deleted, or the person is taken off a row other people share) or in KEEP
+with a written reason. ZugaPlatform's tests/test_account_deletion_schema.py
+builds the whole schema and fails when a table is in neither. The same check
+runs against the live database after every deletion (`left_behind`), so a table
+nobody listed shows up in the result instead of staying silent.
+
+HOW A PERSON IS MATCHED. Not by account id alone. The embedded studios (Learn,
+Video, Audio) are handed the caller's EMAIL by the platform loader and save it
+in their `user_id` column, and some early Ludus rows hold a SuperTokens id or
+the first 16 characters of the account id. `Person.keys` is all of them.
+
+OUTSIDE THIS DATABASE (files, side databases, vendors): the host app registers
+a hook with register_deletion_hook(). See ZugaPlatform app/account_cleanup.py.
+
+SQL templates: `{col}` means "this column holds one of the person's keys".
+`:tomb` is a random marker, new for every deletion and not derived from the
+person. Steps run in order.
+"""
+
+import logging
+import re
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+
+from sqlalchemy import text
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Person:
+    id: str
+    email: str
+    #: SuperTokens ids. Often two: a password sign-in and a Google one for the same email.
+    sign_in_ids: tuple[str, ...] = ()
+
+    @property
+    def keys(self) -> tuple[str, ...]:
+        """Every value a user column may hold for this person, lower-cased."""
+        found = [self.id, self.email, *self.sign_in_ids]
+        if len(self.id) == 36:  # a uuid: an old Ludus build saved it cut to 16 characters
+            found.append(self.id[:16])
+        return tuple(dict.fromkeys(k.strip().lower() for k in found if k and k.strip()))
+
+
+@dataclass(frozen=True)
+class Step:
+    """One statement: DELETE the matching rows, or UPDATE them when `set` is given."""
+
+    table: str
+    where: str = "{user_id}"
+    set: str | None = None
+
+
+_MY_CREATIONS = "SELECT id FROM forge_creations WHERE {creator_id}"
+#: A published app, or one somebody else has installed, also belongs to them:
+#: the app stays and loses its author. Everything else the person built goes.
+_CREATION_IS_MINE_ALONE = (
+    "{creator_id} AND COALESCE(visibility, 'private') <> 'public' "
+    "AND id NOT IN (SELECT creation_id FROM forge_installs WHERE NOT {user_id})"
+)
+_GONE_CREATIONS = f"SELECT id FROM forge_creations WHERE {_CREATION_IS_MINE_ALONE}"
+
+#: Money a player really paid, and its refunds, stay. Everything else in the
+#: ledger (streaks, achievements, spending) is play history.
+_LEDGER_NOT_MONEY = "source <> 'purchase' AND NOT (source = 'refund' AND ref LIKE 'refund:%')"
+
+
+def _children(*rows: tuple[str, str, str]) -> tuple[Step, ...]:
+    """Rows that hang off a person's row with no foreign key to clean them up."""
+    return tuple(
+        Step(child, f"{col} IN (SELECT id FROM {parent} WHERE {{user_id}})")
+        for child, col, parent in rows
+    )
+
+
+STEPS: tuple[Step, ...] = (
+    # ── Rows that hang off a person's row: before their parents ──────────
+    *_children(
+        ("chat_messages", "session_id", "chat_sessions"),
+        ("webhook_deliveries", "subscription_id", "webhook_subscriptions"),
+        ("zugacode_run_events", "run_id", "zugacode_runs"),
+        ("zugadata_cell_change", "workbook_id", "zugadata_workbook"),
+        ("health_split_template_exercises", "split_id", "health_workout_splits"),
+        ("health_split_template_exercises", "exercise_id", "health_exercises"),
+        ("health_workout_exercises", "workout_id", "health_workouts"),
+        ("health_workout_exercises", "exercise_id", "health_exercises"),
+    ),
+    # ── Forge. Secrets are the person's own keys, so they go even when the app stays ──
+    Step("forge_secrets", f"creation_id IN ({_MY_CREATIONS})"),
+    *(
+        Step(t, f"creation_id IN ({_GONE_CREATIONS})")
+        for t in ("forge_files", "forge_runtimes", "forge_states", "forge_reviews")
+    ),
+    Step("forge_creations", _CREATION_IS_MINE_ALONE),
+    # auto_improve bills the owner on a schedule, so it has to stop too.
+    Step("forge_creations", "{creator_id}", set="creator_id = :tomb, auto_improve = 0"),
+    Step("forge_installs"),
+    Step("forge_reviews"),
+    Step("forge_states"),
+    Step("forge_taste_profiles"),
+    # ── Shared rows: other people use them, so only the person comes off ──
+    Step("audio_comments", "{author}", set="author = :tomb"),
+    Step("audio_comment_replies", "{author}", set="author = :tomb"),
+    Step("audio_project_versions", "{created_by}", set="created_by = :tomb"),
+    Step("audio_project_members", "{added_by}", set="added_by = :tomb"),
+    Step("audio_project_members"),
+    Step("audio_region_locks", "{owner}"),
+    Step("zugadata_cell_change", "{written_by_user_id}", set="written_by_user_id = NULL"),
+    # The course catalogue is shared. The pointer to the person's copy is cleared
+    # because SQLite reuses row ids: left alone it would one day open a stranger's course.
+    *(
+        Step(
+            f"{p}_canonical_courses",
+            f"founder_curriculum_id IN (SELECT id FROM {p}_curriculums WHERE {{user_id}})",
+            set="founder_curriculum_id = NULL",
+        )
+        for p in ("erud", "learn")
+    ),
+    *(
+        Step(f"{p}_canonical_courses", "{discoverer_user_id}", set="discoverer_user_id = :tomb")
+        for p in ("erud", "learn")
+    ),
+    # Party rooms: a room only this person was in goes, a room with others stays.
+    Step("party_member"),
+    Step(
+        "party_room",
+        "{created_by} AND room_id NOT IN (SELECT room_id FROM party_member WHERE NOT {user_id})",
+    ),
+    Step("party_room", "{created_by}", set="created_by = :tomb"),
+    # Pet fights: same rule as Ludus's own opt-out (DELETE /snapshot). Fights against the
+    # house and unfinished fights go; a finished fight is also the other player's history.
+    Step("ludus_pet_battle", "{attacker_id} AND defender_id IS NULL"),
+    Step("ludus_pet_fight", "{attacker_id} AND (defender_id IS NULL OR status = 'active')"),
+    *(
+        Step(t, f"{{{side}}}", set=f"{side} = :tomb")
+        for t in ("ludus_pet_battle", "ludus_pet_fight")
+        for side in ("attacker_id", "defender_id")
+    ),
+    Step("ludus_pet_offer", "{user_id} OR {opponent_id}"),
+    # A used invite code must stay used (NULL would make it valid again), and launch
+    # positions are numbered by counting rows, so a missing row would block the next claim.
+    Step("ludus_invite_code", "{used_by}", set="used_by = :tomb"),
+    Step("ludus_milestone_claim", "{user_id}", set="user_id = :tomb"),
+    Step("ludus_learned_exe", "{last_user}", set="last_user = :tomb"),
+    Step("unit_events", "{user_id}", set="user_id = NULL"),
+    # ── Keyed by something other than user_id ────────────────────────────
+    Step("team_identity", "{user_id} OR {google_email}"),
+    Step("ludus_waitlist", "{email}"),
+    Step("waitlist", "{email}"),
+    Step("ludus_voice_audit", "{account_id}"),
+    # ── Play tokens: history goes, real-money rows stay (see KEEP) ────────
+    Step("gamer_token_ledger", f"{{user_id}} AND {_LEDGER_NOT_MONEY}"),
+    # ── Plain `user_id` tables ───────────────────────────────────────────
+    *(
+        Step(t)
+        for t in (
+            # Platform
+            "agent_tokens", "chat_sessions", "credit_ledger", "devices", "subscription",
+            "theme_overrides", "token_balance", "token_transaction",
+            "user_apps", "user_memories", "user_notification_contacts",
+            "user_push_subscriptions", "voice_sessions", "wallpapers", "user_themes",
+            "webhook_subscriptions", "zugabot_consents", "zugaclaw_heartbeats", "zugaos_persona",
+            # Spiritus
+            "crisis_audit_log", "goal_definitions", "habit_definitions", "habit_insights",
+            "habit_logs", "journal_entries", "meditation_sessions", "mood_entries",
+            "spiritus_consents", "spiritus_cross_studio_signals", "spiritus_daily_challenges",
+            "spiritus_discover_collections", "spiritus_discover_seen", "spiritus_discover_stash",
+            "spiritus_notification_log", "spiritus_notification_preferences",
+            "spiritus_personality", "spiritus_push_subscriptions", "spiritus_user_badges",
+            "spiritus_user_insights", "spiritus_user_settings", "spiritus_user_xp",
+            "spiritus_weekly_narratives", "spiritus_weekly_quests", "spiritus_xp_transactions",
+            "spiritus_zugabot_outbox", "therapist_session_notes",
+            # Health
+            "health_body_log", "health_body_read_key", "health_daily_quest", "health_floor_ask",
+            "health_hunter_goal", "health_hunter_profile", "health_hunter_stats", "health_meal",
+            "health_meal_favorite", "health_meal_reminder", "health_nudge_log",
+            "health_train_sessions", "health_training_plans", "health_workout_schedule",
+            "health_workout_splits", "health_workouts", "health_exercises", "health_xp_ledger",
+            # Docs
+            "compose_posts", "compose_voice_samples", "docs_beat_sheets", "docs_embeddings",
+            "docs_documents", "docs_folders", "docs_oauth_tokens", "docs_social_posts",
+            # Learn (erud_* is today's name, learn_* the tables before the rename)
+            "erud_agent_memory", "erud_attempts", "erud_audit_runs", "erud_concept_events",
+            "erud_course_discoveries", "erud_deepen_spend", "erud_goals", "erud_intake_items",
+            "erud_known_gaps", "erud_learner_skills", "erud_notes", "erud_quiz_attempts",
+            "erud_quiz_results", "erud_quizzes", "erud_read_keys", "erud_review_cards",
+            "erud_sessions", "erud_curriculums",
+            "learn_course_discoveries", "learn_goals", "learn_notes", "learn_quiz_attempts",
+            "learn_quiz_results", "learn_quizzes", "learn_review_cards", "learn_curriculums",
+            # Ludus
+            "gamer_cosmetic_unlock", "gamer_loadout", "gamer_login_streak", "gamer_play_drop",
+            "gamer_subscription", "gamer_token_wallet", "gamer_xp", "gamer_xp_event",
+            "ludus_calendar_chest", "ludus_discord_link", "ludus_drift_audit", "ludus_founder",
+            "ludus_game_counter", "ludus_game_import", "ludus_game_milestone",
+            "ludus_game_play_day", "ludus_game_playtime", "ludus_goal_claim", "ludus_import_run",
+            "ludus_level_crate", "ludus_level_reward", "ludus_new_game_quota", "ludus_party_time",
+            "ludus_pet_element_week", "ludus_pet_move", "ludus_pet_move_chip",
+            "ludus_pet_season_result", "ludus_pet_season_stat", "ludus_pet_snapshot",
+            "ludus_play_day", "ludus_playtime_session", "ludus_prestige", "ludus_session_window",
+            "ludus_steam_link", "ludus_usage_events", "ludus_user_settings",
+            "ludus_witness_check", "ludus_xbox_title_list",
+            # Creative studios
+            "ai_generation_jobs", "audio_export_jobs", "audio_projects", "image_studio_configs",
+            "motion_projects", "video_ai_jobs", "video_characters", "video_distributions",
+            "video_export_jobs", "video_postfx_jobs", "video_shots", "video_surgical_jobs",
+            "video_projects",
+            # Code, Data, Wingmate
+            "cloned_repos", "github_connections", "zugacode_runs", "zugacode_runners",
+            "zugadata_workbook", "wingmate_edit_events", "wingmate_requests",
+            "wingmate_voice_profiles",
+            # Enterprise sign-in (see OPTIONAL)
+            "mfa_session", "org_group_member", "org_member", "saml_identity", "user_mfa",
+            "user_mfa_recovery_code",
+            # Old names (see OPTIONAL)
+            "life_cross_studio_signals", "life_daily_challenges", "life_notification_log",
+            "life_notification_preferences", "life_push_subscriptions", "life_user_badges",
+            "life_user_insights", "life_user_settings", "life_user_xp", "life_weekly_narratives",
+            "life_weekly_quests", "life_xp_transactions", "theme_installs", "theme_reviews",
+            "theme_states",
+        )
+    ),
+)
+
+#: Tables whose absence is normal, so it is not worth a warning on every deletion:
+#: enterprise sign-in (off on zugabot.ai) and names from before the Spiritus rename,
+#: which the standalone Spiritus database on the Mac still uses.
+OPTIONAL: frozenset[str] = frozenset(
+    s.table
+    for s in STEPS
+    if s.table.startswith(("life_", "mfa_", "org_", "saml_", "user_mfa"))
+    or s.table in ("theme_installs", "theme_reviews", "theme_states")
+)
+
+#: What stays after a deletion, and why. A key is a table, or `table.column` when
+#: only that column is left alone.
+KEEP: dict[str, str] = {
+    # Money. Waiting on Mike for how long (hivemind #1332).
+    "gamer_payment_event": "payment record: real-money purchase and refund events from Tebex",
+    "gamer_token_ledger": "payment record: only 'purchase' rows and their refunds are left",
+    "forge_purchases": "sale record between two people: the other side's proof of the sale",
+    # Proof. Waiting on Mike, same question.
+    "compliance_acknowledgment": "proof the person accepted the terms and the age check",
+    "auth_audit_event": "an organisation's own sign-in audit trail (enterprise only)",
+    # Company records. The people in them are staff acting for Zuga, not app users.
+    "blog_posts": "company blog: author and approver are staff or Zugabot",
+    "dimension_proposals": "telemetry definitions: who on the team proposed or decided",
+    "dimension_registry": "telemetry definitions: who on the team proposed or approved",
+    "docs_social_posts.account_id": "a company social account, not a person",
+    "docs_social_posts.approved_by": "company post shared by the team: staff name",
+    "docs_social_posts.created_by": "company post shared by the team: staff name",
+    "docs_social_posts.drafted_by": "company post shared by the team: staff name",
+    "docs_social_posts.posted_by": "company post shared by the team: staff name",
+    "node_action_proposals": "audit of who approved an action on a company machine",
+    "operator_insights": "requester is a program name, not a person",
+    "operator_queue": "requester is a program name, not a person",
+    "operator_sessions": "requester is a program name, not a person",
+    "printer_account_members": "which staff may post to a company account; managed in Printer",
+    "printer_accounts": "company social accounts",
+    "printer_invites": "which staff may use Printer; managed there",
+    "printer_issues": "company posting to-do list",
+    "printer_owners": "company posting desks and their staff contact",
+    "printer_post_deletions": "audit of deleted company posts",
+    "printer_research_notes": "company research notes",
+    "printer_slots": "company posting schedule",
+    "zugacode_mac_queue_holds": "company build queue, owner only",
+    "zugacode_mac_queue_presses": "company build queue, owner only",
+    "zugacode_review_comments": "company code review, owner only",
+    # Not a person at all.
+    "ludus_waitlist.referred_by": "a referral code, not a person",
+    "spiritus_discover_sources": "author of a published book or talk",
+    "video_surgical_jobs.claimed_by": "name of the worker machine",
+}
+
+#: Column names that usually point at a person.
+PERSON_COLUMN = re.compile(
+    r"(^|_)(user|user_id|email|owner|owner_id|author|author_id|creator|creator_id"
+    r"|buyer_id|seller_id|attacker_id|defender_id|opponent_id|account_id|member_id"
+    r"|player_id|requester|subject|last_user|actor|actor_id)$|_by$"
+)
+
+_PLACEHOLDER = re.compile(r"\{(\w+)\}")
+
+
+def unlisted_person_columns(schema: dict[str, list[str]]) -> list[str]:
+    """`table.column` for every person column that no rule covers. Empty is good.
+
+    `schema` is {table: [column, ...]}. The users row itself is deleted last, by
+    delete_person_data(), so it needs no rule.
+    """
+    covered = {(s.table, col) for s in STEPS for col in _PLACEHOLDER.findall(s.where)}
+    return sorted(
+        f"{table}.{col}"
+        for table, cols in schema.items()
+        for col in cols
+        if table != "users"
+        and PERSON_COLUMN.search(col)
+        and (table, col) not in covered
+        and table not in KEEP
+        and f"{table}.{col}" not in KEEP
+    )
+
+
+def unlisted_child_tables(schema: dict[str, list[str]], cascades: set[str]) -> list[str]:
+    """Tables that look like children of a person's table but have no rule.
+
+    chat_messages has no user column, only a session_id naming a chat_sessions
+    row, which is how it was missed. The sign: same first word, and a `<thing>_id`
+    column matching a ruled table called `..._<thing>` or `..._<thing>s`.
+    `cascades` are tables the database cleans up itself (ON DELETE CASCADE).
+    """
+    ruled = {s.table for s in STEPS}
+    found = set()
+    for table, cols in schema.items():
+        if table in ruled or table in cascades or table in KEEP or table == "users":
+            continue
+        family = table.split("_")[0] + "_"
+        for col in cols:
+            if col.endswith("_id") and any(
+                p.startswith(family) and p.endswith((f"_{col[:-3]}", f"_{col[:-3]}s")) for p in ruled
+            ):
+                found.add(f"{table}.{col}")
+    return sorted(found)
+
+
+# ── Hooks: data this database does not hold ──────────────────────────────
+
+#: Takes the person and whether this is only a preview; returns {what: how many}.
+DeletionHook = Callable[[Person, bool], Awaitable[dict[str, int]]]
+
+
+async def _email_links(person: Person, preview: bool) -> dict[str, int]:
+    """Verification and reset links, which live in auth.db under the email."""
+    from core.auth.email_token_store import forget_email
+
+    return {"email_tokens": await forget_email(person.email, preview)}
+
+
+_hooks: dict[str, DeletionHook] = {"email_links": _email_links}
+
+
+def register_deletion_hook(name: str, hook: DeletionHook) -> None:
+    """Add a cleaner for files, side databases or a vendor. The same name replaces."""
+    _hooks[name] = hook
+
+
+async def _run_hooks(person: Person, preview: bool, result: dict) -> None:
+    for name, hook in _hooks.items():
+        try:
+            result["outside_database"][name] = await hook(person, preview)
+        except Exception as exc:
+            logger.exception("Account deletion: cleaner %s failed for user %s", name, person.id)
+            result["failed"][name] = f"{type(exc).__name__}: {exc}"
+
+
+# ── Running it ───────────────────────────────────────────────────────────
+
+
+def _sql(template: str, person: Person) -> tuple[str, dict[str, str]]:
+    binds = {f"k{i}": k for i, k in enumerate(person.keys)}
+    marks = ", ".join(f":{b}" for b in binds)
+    return _PLACEHOLDER.sub(rf"LOWER(CAST(\1 AS TEXT)) IN ({marks})", template), binds
+
+
+async def _read_schema(session) -> dict[str, list[str]]:
+    from sqlalchemy import inspect
+
+    def _read(conn) -> dict[str, list[str]]:
+        insp = inspect(conn)
+        return {t: [c["name"] for c in insp.get_columns(t)] for t in insp.get_table_names()}
+
+    return await (await session.connection()).run_sync(_read)
+
+
+async def _count(session, table: str, template: str, person: Person) -> int:
+    where, binds = _sql(template, person)
+    return (await session.execute(text(f"SELECT COUNT(*) FROM {table} WHERE {where}"), binds)).scalar_one()
+
+
+async def preview_person_data(person: Person) -> dict:
+    """What delete_person_data() would do, counted, changing nothing."""
+    from core.database.session import get_session
+
+    result: dict = {"rows_to_delete": {}, "rows_to_unlink": {}, "outside_database": {}, "failed": {}}
+    async with get_session() as session:
+        schema = await _read_schema(session)
+        for step in STEPS:
+            if step.table in schema and (n := await _count(session, step.table, step.where, person)):
+                bucket = result["rows_to_unlink" if step.set else "rows_to_delete"]
+                bucket[step.table] = bucket.get(step.table, 0) + n
+    await _run_hooks(person, True, result)
+    return result
+
+
+async def delete_person_data(person: Person) -> dict:
+    """Delete or unlink everything that points at `person`, then delete the users row.
+
+    Nothing fails silently: a rule that errors is in `failed`, and then the users
+    row STAYS so the deletion can be run again (every step is safe to repeat).
+    `complete` is True only when nothing failed and nothing was left behind.
+    """
+    from core.database.session import get_session
+
+    result: dict = {
+        "related_rows_deleted": {},
+        "rows_unlinked": {},
+        "outside_database": {},
+        "kept": {},
+        "left_behind": {},
+        "missing_tables": [],
+        "failed": {},
+        "app_user_deleted": False,
+        "complete": False,
+    }
+    # Before the rows go: some cleaners read them to find the person's files.
+    await _run_hooks(person, False, result)
+
+    async with get_session() as session:
+        schema = await _read_schema(session)
+        result["missing_tables"] = sorted({s.table for s in STEPS} - schema.keys() - OPTIONAL)
+        if result["missing_tables"]:
+            logger.warning(
+                "Account deletion: on the list but not in this database "
+                "(renamed? then the new name needs a rule): %s",
+                ", ".join(result["missing_tables"]),
+            )
+
+        tomb = f"deleted-{uuid.uuid4().hex[:12]}"
+        todo = [s for s in STEPS if s.table in schema]
+        while todo:
+            # A foreign key can refuse a row until a later step has removed what
+            # points at it, so refused steps get another turn while others succeed.
+            refused: list[tuple[Step, Exception]] = []
+            for step in todo:
+                where, binds = _sql(step.where, person)
+                if step.set is None:
+                    sql, bucket = f"DELETE FROM {step.table} WHERE {where}", result["related_rows_deleted"]
+                else:
+                    sql, bucket = f"UPDATE {step.table} SET {step.set} WHERE {where}", result["rows_unlinked"]
+                    if ":tomb" in step.set:
+                        binds["tomb"] = tomb
+                try:
+                    rows = (await session.execute(text(sql), binds)).rowcount
+                except Exception as exc:
+                    refused.append((step, exc))
+                    continue
+                if rows > 0:
+                    bucket[step.table] = bucket.get(step.table, 0) + rows
+            if len(refused) == len(todo):
+                for step, exc in refused:
+                    result["failed"][step.table] = f"{type(exc).__name__}: {getattr(exc, 'orig', exc)}"
+                break
+            todo = [step for step, _ in refused]
+
+        # Look again, in every person column: on the keep list, or a gap in the rules.
+        for table, cols in schema.items():
+            for col in filter(PERSON_COLUMN.search, cols):
+                if table != "users" and (n := await _count(session, table, f"{{{col}}}", person)):
+                    on_purpose = table in KEEP or f"{table}.{col}" in KEEP
+                    result["kept" if on_purpose else "left_behind"][f"{table}.{col}"] = n
+
+        if not result["failed"]:
+            try:
+                await session.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": person.id})
+                result["app_user_deleted"] = True
+            except Exception as exc:  # a new table with a foreign key to users and no rule here
+                result["failed"]["users"] = f"{type(exc).__name__}: {getattr(exc, 'orig', exc)}"
+
+    if result["failed"]:
+        logger.error("Account deletion NOT finished for user %s, run it again: %s", person.id, result["failed"])
+    elif result["left_behind"]:
+        logger.error(
+            "Account deletion left rows of user %s behind, auth/account_deletion.py needs a rule: %s",
+            person.id, result["left_behind"],
+        )
+    result["complete"] = result["app_user_deleted"] and not result["left_behind"]
+    return result

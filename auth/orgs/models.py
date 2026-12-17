@@ -12,7 +12,7 @@ unset leaves ZugaPlatform's database exactly as it was.
 
 user_id columns carry no foreign key to `users`: none of ZugaCore's tables do
 (UserApp, ZugabotConsent, token_balance, ...) and admin hard-delete cascades by
-table name through auth.routes._USER_DEPENDENT_TABLES instead, which lists
+table name through auth.account_deletion.STEPS instead, which lists
 org_member and org_group_member. The org -> member / group -> group_member
 links ARE foreign keys with ON DELETE CASCADE, so deleting an org can never
 strand its rows (SQLite honours this because database/session.py turns
