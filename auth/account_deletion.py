@@ -228,9 +228,9 @@ STEPS: tuple[Step, ...] = (
             "ludus_steam_link", "ludus_user_settings",
             "ludus_witness_check", "ludus_xbox_title_list",
             # Creative studios
-            "audio_export_jobs", "image_studio_configs", "motion_projects", "video_ai_jobs", "video_characters", "video_distributions",
+            "audio_export_jobs", "image_studio_configs", "motion_projects", "video_ai_job_meta", "video_ai_jobs", "video_characters", "video_distributions",
             "video_export_jobs", "video_postfx_jobs", "video_shots", "video_surgical_jobs",
-            "video_projects",
+            "video_projects", "video_renders",
             # Code, Data, Wingmate
             "cloned_repos", "github_connections", "zugacode_runs", "zugacode_runners",
             "zugadata_workbook", "wingmate_edit_events", "wingmate_requests",
