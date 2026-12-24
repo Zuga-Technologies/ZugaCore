@@ -11,13 +11,14 @@ Usage:
 """
 
 import asyncio
+import hmac
 import logging
 import os
 import re
 import signal
 import time
 
-from fastapi import FastAPI, APIRouter
+from fastapi import APIRouter, FastAPI, Header, HTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -175,7 +176,11 @@ def start_idle_watchdog(app: FastAPI) -> None:
 
 
 def add_lifecycle_support(app: FastAPI, prefix: str):
-    """Add drain middleware and lifecycle shutdown endpoint to any studio.
+    """Add drain middleware and lifecycle endpoints to any studio.
+
+    The shutdown endpoint stops the whole process, so it only exists when
+    LIFECYCLE_SHUTDOWN_KEY is set, and every call must send that key in the
+    X-Lifecycle-Key header. Leave the variable unset on a public host.
 
     Args:
         app: The FastAPI application instance
@@ -191,15 +196,19 @@ def add_lifecycle_support(app: FastAPI, prefix: str):
     # Add lifecycle endpoint
     lifecycle_router = APIRouter(tags=["lifecycle"])
 
-    @lifecycle_router.post(f"{prefix}/lifecycle/shutdown")
-    async def lifecycle_shutdown():
-        """Orchestrator-initiated graceful shutdown."""
-        if _draining:
-            return {"status": "already_draining"}
+    shutdown_key = os.environ.get("LIFECYCLE_SHUTDOWN_KEY", "").strip()
+    if shutdown_key:
+        @lifecycle_router.post(f"{prefix}/lifecycle/shutdown")
+        async def lifecycle_shutdown(x_lifecycle_key: str = Header(default="")):
+            """Orchestrator-initiated graceful shutdown."""
+            if not hmac.compare_digest(x_lifecycle_key.encode(), shutdown_key.encode()):
+                raise HTTPException(status_code=401, detail="Unauthorized")
+            if _draining:
+                return {"status": "already_draining"}
 
-        # Start shutdown in background so we can return 200 first
-        asyncio.create_task(_do_shutdown())
-        return {"status": "shutting_down", "in_flight": _in_flight}
+            # Start shutdown in background so we can return 200 first
+            asyncio.create_task(_do_shutdown())
+            return {"status": "shutting_down", "in_flight": _in_flight}
 
     @lifecycle_router.get(f"{prefix}/lifecycle/status")
     async def lifecycle_status():
