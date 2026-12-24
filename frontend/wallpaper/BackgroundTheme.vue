@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, watch, nextTick, computed, defineAsyncComponent, shallowRef } from 'vue'
 import { api } from '@core/api/client'
+import { savedPictureUrl } from '@core/wallpaper/savedPicture'
 import { isGpuLite, GPU_OVERRIDE_EVENT } from '@core/utils/graphicsCapability'
 import {
   type ThemeId,
@@ -96,10 +97,10 @@ let userRotateTimer: ReturnType<typeof setInterval> | null = null
 // Incremented by stopUserTheme() to invalidate any in-flight startUserTheme fetches
 let userThemeReqVersion = 0
 
-function buildWallpaperUrl(w: UserWallpaper): string {
+async function buildWallpaperUrl(w: UserWallpaper): Promise<string | null> {
   // Switch on source_studio (which studio owns this asset) — kind drives template branching
   if (w.source_studio === 'video') return `/api/video/wallpaper/${w.source_id}/download`
-  return `/api/image/saved/${w.source_id}`  // source_studio === 'image'
+  return savedPictureUrl(w.source_id).catch(() => null)  // source_studio === 'image'
 }
 
 // Persist rotation position per-theme so remounts (e.g. each ZugaLife start)
@@ -134,7 +135,9 @@ async function startUserTheme(themeId: string) {
   if (pinId) {
     const pinned = userWallpapers.value.find(w => w.id === pinId)
     if (pinned) {
-      userCurrentUrl.value = buildWallpaperUrl(pinned)
+      const url = await buildWallpaperUrl(pinned)
+      if (myVersion !== userThemeReqVersion) return
+      userCurrentUrl.value = url
       userCurrentKind.value = pinned.kind
       return  // pinned: no rotation timer needed
     }
@@ -146,17 +149,21 @@ async function startUserTheme(themeId: string) {
   const resumeIdx = savedId ? userWallpapers.value.findIndex(w => w.id === savedId) : -1
   userCurrentIndex.value = resumeIdx >= 0 ? resumeIdx : 0
   const first = userWallpapers.value[userCurrentIndex.value]
-  userCurrentUrl.value = buildWallpaperUrl(first)
+  const firstUrl = await buildWallpaperUrl(first)
+  if (myVersion !== userThemeReqVersion) return
+  userCurrentUrl.value = firstUrl
   userCurrentKind.value = first.kind
   writeSavedRotationId(themeId, first.id)
   const intervalMs = (userThemeData.value?.rotation_interval_minutes ?? 30) * 60 * 1000
   if (userWallpapers.value.length > 1) {
-    userRotateTimer = setInterval(() => {
-      userPreviousUrl.value = userCurrentUrl.value
-      userPreviousKind.value = userCurrentKind.value
+    userRotateTimer = setInterval(async () => {
       userCurrentIndex.value = (userCurrentIndex.value + 1) % userWallpapers.value.length
       const next = userWallpapers.value[userCurrentIndex.value]
-      userCurrentUrl.value = buildWallpaperUrl(next)
+      const nextUrl = await buildWallpaperUrl(next)
+      if (myVersion !== userThemeReqVersion || !nextUrl) return  // stopped meanwhile, or no picture: keep this one
+      userPreviousUrl.value = userCurrentUrl.value
+      userPreviousKind.value = userCurrentKind.value
+      userCurrentUrl.value = nextUrl
       userCurrentKind.value = next.kind
       writeSavedRotationId(themeId, next.id)
       userShowCurrent.value = false
