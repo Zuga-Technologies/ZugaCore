@@ -27,13 +27,13 @@ export interface SubscriptionInfo {
 export interface Pack {
   id: string
   tokens: number
-  price_cents: number
+  price_cents: number | null     // null when Stripe could not be asked
 }
 
 export interface Tier {
   id: string
   tokens_per_month: number
-  price_cents: number
+  price_cents: number | null
 }
 
 export interface UsageBucket {

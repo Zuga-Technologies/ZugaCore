@@ -3,6 +3,12 @@ import { defineStore } from 'pinia'
 import { api } from '../api/client'
 import type { TokenBalance, Transaction, SubscriptionInfo, Pack, Tier, UsageSummary, HistoryFilter, SpendingCap, AutotopupSettings } from './types'
 
+/** The server's own words when it sent some, else plain ones. Never "Failed to fetch". */
+function errorText(e: any, fallback: string): string {
+  const detail = e?.body?.detail
+  return typeof detail === 'string' && detail ? detail : fallback
+}
+
 export const useTokenStore = defineStore('zugatokens', () => {
   // ── State ────────────────────────────────────────────────────────
   const balance = ref<TokenBalance | null>(null)
@@ -13,6 +19,7 @@ export const useTokenStore = defineStore('zugatokens', () => {
   const loading = ref(false)
   const purchaseLoading = ref<string | null>(null)
   const purchaseError = ref<string | null>(null)
+  const cancelError = ref<string | null>(null)
   const usage = ref<UsageSummary | null>(null)
   const historyFilter = ref<HistoryFilter>({ type: null, days: null })
   const spendingCap = ref<SpendingCap | null>(null)
@@ -147,7 +154,7 @@ export const useTokenStore = defineStore('zugatokens', () => {
       window.location.href = checkout_url
     } catch (e: any) {
       console.error('Purchase failed:', e)
-      purchaseError.value = e?.body?.detail || e?.message || 'Purchase failed. Please try again.'
+      purchaseError.value = errorText(e, 'We could not start the checkout. Nothing was charged. Please try again.')
       purchaseLoading.value = null
     }
   }
@@ -160,19 +167,22 @@ export const useTokenStore = defineStore('zugatokens', () => {
       window.location.href = checkout_url
     } catch (e: any) {
       console.error('Subscribe failed:', e)
-      purchaseError.value = e?.body?.detail || e?.message || 'Subscription failed. Please try again.'
+      purchaseError.value = errorText(e, 'We could not start the checkout. Nothing was charged. Please try again.')
       purchaseLoading.value = null
     }
   }
 
   async function cancelSubscription() {
     if (!confirm('Cancel your subscription? You\'ll keep remaining tokens until the end of your billing period.')) return
+    cancelError.value = null
     try {
       await api.post('/api/tokens/cancel-subscription')
       await fetchAll()
       _notify()
     } catch (e) {
       console.error('Cancel failed:', e)
+      // The request may have died after the server acted, so don't claim either way.
+      cancelError.value = `${errorText(e, 'Something went wrong.')} We could not confirm the cancellation, so your plan may still renew. Try again, or cancel from Manage billing.`
     }
   }
 
@@ -203,6 +213,7 @@ export const useTokenStore = defineStore('zugatokens', () => {
     loading,
     purchaseLoading,
     purchaseError,
+    cancelError,
     usage,
     historyFilter,
     spendingCap,

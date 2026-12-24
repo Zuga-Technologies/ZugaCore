@@ -31,8 +31,22 @@ const txTypeIcon: Record<string, any> = {
 }
 
 function openPurchase() {
+  store.purchaseError = null
   store.loadPacks()
   showPurchaseModal.value = true
+}
+
+// The plans sit below the packs, so on a phone the message can be off screen.
+const purchaseErrorRef = ref<HTMLElement | null>(null)
+watch(() => store.purchaseError, async (msg) => {
+  if (!msg) return
+  await nextTick()
+  purchaseErrorRef.value?.scrollIntoView({ block: 'nearest' })
+})
+
+/** Stripe's live price, or words: a price we could not fetch is not $0. */
+function priceText(cents: number | null, digits: number): string {
+  return cents == null ? 'Price unavailable' : `$${(cents / 100).toFixed(digits)}`
 }
 
 // ── Usage breakdown ("where your tokens go") ────────────────────────────
@@ -125,12 +139,13 @@ async function removeCap() {
 }
 
 // ── Auto top-up (opt-in; only shown when server flag is on) ─────────────
-const TOPUP_PACK_OPTIONS = [
-  { value: 'starter', label: '200 tokens' },
-  { value: 'standard', label: '550 tokens' },
-  { value: 'best_value', label: '1,200 tokens' },
-  { value: 'bulk', label: '3,500 tokens' },
-]
+// Sizes come from the server: a typed copy here once promised 3,500 for a pack
+// that credits 3,125 (hm-#1388).
+const topupPackOptions = computed(() =>
+  store.packs.map(p => ({ value: p.id, label: `${p.tokens.toLocaleString()} tokens` })))
+watch(() => store.autotopup.available, (on) => {
+  if (on && !store.packs.length) store.loadPacks()
+}, { immediate: true })
 const atEnabled = ref(false)
 const atThreshold = ref<number | null>(null)
 const atPack = ref('standard')
@@ -303,6 +318,7 @@ onMounted(() => store.fetchAll())
           </button>
         </div>
       </div>
+      <p v-if="store.cancelError" class="bp-error" role="alert">{{ store.cancelError }}</p>
     </section>
 
     <!-- ── Desktop dashboard: history (left, wide) + controls (right) ────── -->
@@ -395,7 +411,8 @@ onMounted(() => store.fetchAll())
             <label class="bp-at-field">
               <span>buy</span>
               <select v-model="atPack" class="bp-filter-select" :disabled="!store.autotopup.has_card">
-                <option v-for="o in TOPUP_PACK_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+                <option v-if="!topupPackOptions.length" :value="atPack" disabled>Pack sizes unavailable</option>
+                <option v-for="o in topupPackOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
               </select>
             </label>
           </div>
@@ -544,6 +561,8 @@ onMounted(() => store.fetchAll())
             </div>
           </div>
 
+          <p v-if="store.purchaseError" ref="purchaseErrorRef" class="bp-error" role="alert">{{ store.purchaseError }}</p>
+
           <!-- Token packs as pressable tiles -->
           <div class="bp-section">
             <p class="bp-section-label">One-time packs</p>
@@ -564,7 +583,7 @@ onMounted(() => store.fetchAll())
                   <span class="bp-pack-tokens-num">{{ pack.tokens.toLocaleString() }}</span>
                   <span class="bp-pack-tokens-label">tokens</span>
                 </div>
-                <div class="bp-pack-price">${{ (pack.price_cents / 100).toFixed(2) }}</div>
+                <div class="bp-pack-price">{{ priceText(pack.price_cents, 2) }}</div>
               </button>
             </div>
           </div>
@@ -585,7 +604,7 @@ onMounted(() => store.fetchAll())
                 <p class="bp-tier-name">{{ tier.id }}</p>
                 <p class="bp-tier-tokens">{{ tier.tokens_per_month.toLocaleString() }}</p>
                 <p class="bp-tier-tokens-label">tokens / month</p>
-                <p class="bp-tier-price">${{ (tier.price_cents / 100).toFixed(0) }} <span class="bp-tier-price-cycle">/ mo</span></p>
+                <p class="bp-tier-price">{{ priceText(tier.price_cents, 0) }} <span v-if="tier.price_cents != null" class="bp-tier-price-cycle">/ mo</span></p>
               </button>
             </div>
             <p v-if="store.subscription.subscribed" class="bp-tier-foot">
@@ -1230,6 +1249,18 @@ onMounted(() => store.fetchAll())
   color: var(--text-tertiary, #737373);
   margin-top: 0.125rem;
 }
+
+.bp-error {
+  margin: 0 0 1.25rem;
+  padding: 0.75rem 0.875rem;
+  border-radius: 9px;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  background: rgba(239, 68, 68, 0.10);
+  color: #fca5a5;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+}
+.bp-subscription .bp-error { margin: 1rem 0 0; }
 
 .bp-section { margin-bottom: 1.25rem; }
 .bp-section:last-child { margin-bottom: 0; }
