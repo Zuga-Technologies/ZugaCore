@@ -12,6 +12,10 @@ Shared foundation layer for the [Zuga](https://github.com/Zuga-Technologies) stu
 | `database/` | SQLAlchemy async engine, session management, auto-migration |
 | `credits/` | Token wallet (3-bucket: free, subscription, purchased), spend tracking |
 | `plugins/` | `StudioPlugin` and `ProxyPlugin` abstract base classes |
+| `gateway/` | AI gateway: model calls billed to the user's tokens |
+| `lifecycle/` | Request draining and, when `LIFECYCLE_SHUTDOWN_KEY` is set, a shutdown route that needs that key |
+| `theme/` | Saved user themes |
+| `events/` | `emit()`: sends a studio event to the platform |
 
 ### Frontend (TypeScript)
 
@@ -22,15 +26,9 @@ Shared foundation layer for the [Zuga](https://github.com/Zuga-Technologies) stu
 | `frontend/plugins/interface.ts` | `StudioFrontendPlugin` type definition |
 | `frontend/theme/` | Tailwind preset (colors, animations) + base CSS (glass cards, buttons) |
 
-### Scripts
-
-| File | Purpose |
-|------|---------|
-| `scripts/setup-symlinks.sh` | Creates backend symlinks for studios (cross-platform) |
-
 ## Usage
 
-ZugaCore is designed to be included as a **git submodule** in studio repos:
+A studio needs a copy of this repo at `core/`, for example as a git submodule:
 
 ```bash
 # In your studio repo
@@ -60,10 +58,9 @@ import type { StudioFrontendPlugin } from '@core/plugins/interface'
 
 ### Backend Integration
 
-Create symlinks so Python can resolve `from core.xxx`:
+Link (or copy) the folders you use so Python can resolve `from core.xxx`:
 
 ```bash
-# setup.sh handles this, or manually:
 ln -s ../core/auth     backend/core/auth
 ln -s ../core/database backend/core/database
 ln -s ../core/credits  backend/core/credits
@@ -126,9 +123,12 @@ Three operating modes based on environment:
 |----------|-------------|-----|
 | Inside ZugaPlatform | `DirectCreditClient` | Shares ZugaPlatform's database |
 | Standalone + `ZUGAAPP_CREDITS_URL` set | `HttpCreditClient` | Calls ZugaPlatform's credit API |
-| Standalone + no URL | `DirectCreditClient` | Uses own SQLite with 50 free daily tokens |
+| Standalone + no URL | `NullCreditClient` | Logs only, nothing is charged |
 
-`CREDIT_FAIL_MODE=open` (default) allows spending when the credit server is unreachable.
+A new account gets 50 free tokens once (`ZUGATOKEN_WELCOME_GRANT`), not every day.
+
+When the credit server is unreachable, spending is blocked (`CREDIT_FAIL_MODE=closed`, the default).
+Set `CREDIT_FAIL_MODE=open` in development only.
 
 ## Requirements
 
@@ -141,8 +141,7 @@ pip install -r requirements.txt
 
 ## Studios Using ZugaCore
 
-- [ZugaLife](https://github.com/Zuga-Technologies/ZugaLife) — Wellness and life tracking
-- More coming soon
+Spiritus (wellness), ZugaPlatform (zugabot.ai), ZugaTrader and the other Zuga studios.
 
 ## License
 
