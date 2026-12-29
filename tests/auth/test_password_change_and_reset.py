@@ -58,7 +58,23 @@ def w(db, monkeypatch, tmp_path):
 
     monkeypatch.setenv("ALLOWED_EMAILS", f"{INVITED},{MEMBER}")
     core = FakeCore()
-    state = SimpleNamespace(core=core, links=[], revoked=[], db=db)
+    state = SimpleNamespace(core=core, links=[], revoked=[], db=db, current="h-current",
+                            sessions={"st-member": ["h-current", "h-phone"]})
+
+    # the library's session calls, over the sessions the server holds
+    from supertokens_python.recipe.session.recipe import SessionRecipe
+
+    async def handles_for(user_id, *args, **kwargs):
+        return list(state.sessions.get(user_id, []))
+
+    async def revoke_handles(handles, *args, **kwargs):
+        for user_id, held in state.sessions.items():
+            state.sessions[user_id] = [h for h in held if h not in handles]
+        return handles
+
+    session_recipe = SimpleNamespace(recipe_implementation=SimpleNamespace(
+        get_all_session_handles_for_user=handles_for, revoke_multiple_sessions=revoke_handles))
+    monkeypatch.setattr(SessionRecipe, "get_instance", staticmethod(lambda: session_recipe))
 
     # the library's real update code, pointed at the fake server
     config = SimpleNamespace(sign_up_feature=SimpleNamespace(
@@ -129,7 +145,8 @@ def w(db, monkeypatch, tmp_path):
 
     app = FastAPI()
     app.include_router(routes.router)
-    app.dependency_overrides[get_current_user] = lambda: CurrentUser(id="m", email=MEMBER)
+    app.dependency_overrides[get_current_user] = lambda: CurrentUser(
+        id="m", email=MEMBER, session_id=state.current)
 
     core.add("st-member", MEMBER, OLD)
     _add_row(db, id="m", email=MEMBER, auth_provider="password",
@@ -289,3 +306,59 @@ def test_forgot_password_answers_the_same_with_and_without_an_account(w):
 
     assert len({(r.status_code, r.text) for r in answers}) == 1
     assert [to for to, _ in w.links] == [MEMBER, INVITED]
+
+
+# ── a changed password ends the other sessions ──────────────────────────
+
+
+def _two_sign_ins(w, monkeypatch):
+    """A password sign-in and a Google one for the same person, three devices."""
+    import core.auth.routes as routes
+
+    async def both(record):
+        return ["st-member", "st-google"]
+
+    monkeypatch.setattr(routes, "find_sign_ins", both)
+    w.sessions["st-google"] = ["h-laptop"]
+
+
+def test_change_password_ends_other_sessions_and_keeps_this_one(w, monkeypatch):
+    _two_sign_ins(w, monkeypatch)
+
+    res = _change(w, OLD, NEW)
+
+    assert res.status_code == 200, res.text
+    assert w.sessions == {"st-member": ["h-current"], "st-google": []}
+    assert "other devices" in res.json()["message"]
+
+
+def test_change_password_that_cannot_tell_this_session_ends_all_and_says_so(w, monkeypatch):
+    _two_sign_ins(w, monkeypatch)
+    w.current = None
+
+    res = _change(w, OLD, NEW)
+
+    assert res.status_code == 200, res.text
+    assert w.sessions == {"st-member": [], "st-google": []}
+    assert "sign in again" in res.json()["message"]
+
+
+def test_change_password_says_when_other_sessions_could_not_be_ended(w, monkeypatch):
+    from supertokens_python.recipe.session.recipe import SessionRecipe
+
+    async def down(*args, **kwargs):
+        raise ConnectionError("sign-in server is away")
+
+    monkeypatch.setattr(SessionRecipe.get_instance().recipe_implementation,
+                        "revoke_multiple_sessions", down)
+
+    res = _change(w, OLD, NEW)
+
+    assert res.status_code == 200, res.text  # the password did change
+    assert w.core.users["st-member"]["password"] == NEW
+    assert "could not sign out" in res.json()["message"]
+
+
+def test_a_refused_password_change_ends_no_session(w):
+    assert _change(w, "not my password 9", NEW).status_code == 401
+    assert w.sessions["st-member"] == ["h-current", "h-phone"]

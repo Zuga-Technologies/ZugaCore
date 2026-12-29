@@ -1127,7 +1127,36 @@ async def change_password(
 
     await _set_password(st_id, body.new_password)
 
-    return MessageResponse(message="Password updated successfully.")
+    return MessageResponse(message=await _end_other_sessions(record, user.session_id))
+
+
+async def _end_other_sessions(record, keep: str | None) -> str:
+    """Sign this person out everywhere but session `keep`. Returns what to tell them.
+
+    With no `keep` (we cannot tell which session is asking) every session ends.
+    The password has already changed, so a failure here is told, not raised.
+    """
+    from supertokens_python.recipe.session.asyncio import (
+        get_all_session_handles_for_user,
+        revoke_multiple_sessions,
+    )
+
+    try:
+        others = [
+            handle
+            for sign_in_id in await find_sign_ins(record)
+            for handle in await get_all_session_handles_for_user(sign_in_id)
+            if handle != keep
+        ]
+        if others:
+            await revoke_multiple_sessions(others)
+    except Exception:
+        logger.warning("Password changed but other sessions not ended for user %s",
+                       record.id, exc_info=True)
+        return "Password updated, but we could not sign out your other devices."
+    if keep:
+        return "Password updated. Your other devices are signed out."
+    return "Password updated. Please sign in again, on this device too."
 
 
 # ── Onboarding state ─────────────────────────────────────────────
