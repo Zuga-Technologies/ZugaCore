@@ -151,3 +151,11 @@ async def test_every_name_callers_send_runs_the_one_model(provider, extra):
 
     assert r.status_code == 200, r.text
     assert provider.await_args.kwargs["model"] == "kimi-k2-5"
+
+
+def test_chat_is_priced_at_what_venice_bills():
+    """Venice answers kimi-k2-5 with kimi-k2-6: $0.75 in, $3.50 out per 1M tokens (its price list, 2026-12-29)."""
+    from core.gateway.providers import estimate_chat_cost
+
+    assert estimate_chat_cost(1_000_000, 0) == pytest.approx(0.75)
+    assert estimate_chat_cost(0, 1_000_000) == pytest.approx(3.50)

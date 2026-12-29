@@ -26,9 +26,10 @@ class AIResponse:
 
 # ── Cost Estimation ──────────────────────────────────────────────────
 
-# Venice AI pricing (per 1M tokens)
-VENICE_COST_PER_1M_INPUT = 0.27
-VENICE_COST_PER_1M_OUTPUT = 1.10
+# Venice AI pricing (per 1M tokens), from https://api.venice.ai/api/v1/models on 2026-12-29.
+# Venice no longer lists kimi-k2-5: it answers that name with kimi-k2-6, at kimi-k2-6's price.
+VENICE_COST_PER_1M_INPUT = 0.75
+VENICE_COST_PER_1M_OUTPUT = 3.50
 
 # OpenAI TTS pricing (per 1M characters). Spiritus prices its own speech with this.
 TTS_COST_PER_1M_CHARS = {"tts-1": 15.0, "tts-1-hd": 30.0, "gpt-4o-mini-tts": 12.0}
