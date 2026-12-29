@@ -1,15 +1,14 @@
 """AI Gateway routes — token-gated proxy to AI providers.
 
 Browser-side callers (ZugaExtension, ZugaLife onboarding) hit these endpoints.
-Every call: authenticate → estimate cost → can_spend → call provider → try_spend → respond.
+Every call: authenticate → estimate cost → can_spend (wallet + monthly cap, then the
+daily AI budget) → call provider → record_spend + charge → respond.
 
 Endpoints:
     POST /api/ai/chat   — Text completion (Venice AI)
-    POST /api/ai/tts    — Text-to-speech (OpenAI TTS)
     GET  /api/ai/models — Available models and estimated costs
 """
 
-import base64
 import logging
 
 import httpx
@@ -18,47 +17,46 @@ from pydantic import BaseModel, Field
 
 from core.auth.middleware import get_current_user
 from core.auth.models import CurrentUser
-from core.credits.manager import can_spend, dollars_to_tokens, get_balance, try_spend
+from core.credits.manager import (
+    can_spend,
+    dollars_to_tokens,
+    get_balance,
+    record_spend,
+    try_spend,
+)
 from core.gateway.providers import (
-    TTS_COST_PER_1M_CHARS,
     VENICE_COST_PER_1M_INPUT,
     VENICE_COST_PER_1M_OUTPUT,
     VENICE_DEFAULT_MODEL,
-    call_openai_tts,
     call_venice,
     estimate_chat_cost,
     estimate_chat_tokens_from_prompt,
-    estimate_tts_cost,
 )
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["ai-gateway"])
 
 
-async def _reject_if_insufficient(
-    user_id: str,
-    user_email: str,
-    est_tokens: float,
-    *,
-    feature: str,
-) -> None:
-    """Pre-flight token check shared by chat and tts.
-
-    Raises HTTPException(402) with a structured detail body if the user
-    can't afford the estimated cost. Callers should still do a real deduct
-    via try_spend after the provider call.
-    """
-    if not await can_spend(user_id, user_email, est_tokens):
-        balance = await get_balance(user_id)
-        raise HTTPException(
-            status_code=402,
-            detail={
-                "error": "insufficient_tokens",
-                "message": f"{feature} needs ~{est_tokens:.0f} tokens. You have {balance['total']:.0f}.",
-                "balance": balance,
-                "estimated_cost": round(est_tokens, 1),
-            },
-        )
+async def _reject_if_over_limit(user_id: str, user_email: str, est_tokens: float) -> None:
+    """Raise 402 if the wallet or the user's own monthly cap can't cover the estimate."""
+    if await can_spend(user_id, user_email, est_tokens, capped=True):
+        return
+    balance = await get_balance(user_id)
+    if balance["total"] >= est_tokens:
+        error = "spending_cap_reached"
+        message = f"This call needs ~{est_tokens:.1f} tokens, more than your monthly spending cap allows."
+    else:
+        error = "insufficient_tokens"
+        message = f"This call needs ~{est_tokens:.0f} tokens. You have {balance['total']:.0f}."
+    raise HTTPException(
+        status_code=402,
+        detail={
+            "error": error,
+            "message": message,
+            "balance": balance,
+            "estimated_cost": round(est_tokens, 1),
+        },
+    )
 
 
 # ── Request/Response Models ──────────────────────────────────────────
@@ -86,24 +84,6 @@ class ChatResponse(BaseModel):
     tokens_remaining: float
 
 
-class TTSRequest(BaseModel):
-    """Request for text-to-speech."""
-
-    text: str = Field(min_length=1, max_length=50_000)
-    voice: str = Field(default="shimmer", pattern="^(shimmer|nova|alloy|echo|fable|onyx)$")
-    model: str = Field(default="tts-1-hd", pattern="^(tts-1|tts-1-hd|gpt-4o-mini-tts)$")
-    speed: float = Field(default=1.0, ge=0.25, le=4.0)
-    instruction: str = Field(default="", max_length=1000)
-
-
-class TTSResponse(BaseModel):
-    audio_base64: str
-    model: str
-    characters: int
-    tokens_charged: float
-    tokens_remaining: float
-
-
 # ── Chat Completion ──────────────────────────────────────────────────
 
 
@@ -114,8 +94,9 @@ async def ai_chat(
 ) -> ChatResponse:
     """Token-gated AI text completion via Venice AI.
 
-    Returns 402 with a structured body if the user can't afford the
-    pre-flight estimate; actual cost is deducted after the provider call.
+    Returns 402 with a structured body if the user's wallet or monthly cap can't
+    cover the pre-flight estimate, and 503 if the day's AI budget can't. Both are
+    asked BEFORE the provider call (hm-#1386); actual cost is deducted after it.
     """
     # Build messages
     if body.messages:
@@ -125,15 +106,17 @@ async def ai_chat(
     else:
         raise HTTPException(status_code=400, detail="Either prompt or messages required")
 
-    # Pre-flight estimate. Output is unknown up front — we assume half of
-    # max_tokens as a conservative lower bound. Real cost is reconciled
-    # after the call via try_spend. Under-estimation means a user who
-    # barely passes pre-flight can overspend by ~2x in the worst case.
-    est_input = estimate_chat_tokens_from_prompt(body.prompt, body.messages)
-    est_cost = estimate_chat_cost(est_input, body.max_tokens // 2)
-    est_tokens = dollars_to_tokens(est_cost)
+    # ZugaPlatform-only dependency, and Spiritus imports this package standalone.
+    from core.budget.manager import can_spend as budget_can_spend
+    from core.budget.manager import record_spend as budget_record
 
-    await _reject_if_insufficient(user.id, user.email, est_tokens, feature="This call")
+    # Pre-flight estimate, with the output counted in full: try_spend can only refuse later.
+    est_input = estimate_chat_tokens_from_prompt(body.prompt, body.messages)
+    est_cost = estimate_chat_cost(est_input, body.max_tokens)
+
+    await _reject_if_over_limit(user.id, user.email, dollars_to_tokens(est_cost))
+    if not await budget_can_spend(est_cost):
+        raise HTTPException(status_code=503, detail="Daily AI budget reached; try later.")
 
     # Call Venice AI
     try:
@@ -149,26 +132,25 @@ async def ai_chat(
         logger.exception("Unexpected error calling Venice for user %s", user.id)
         raise HTTPException(status_code=502, detail="AI provider error")
 
-    # Deduct actual cost
-    actual_tokens = dollars_to_tokens(result.cost_usd)
-    spent = await try_spend(
-        user_id=user.id,
-        email=user.email,
-        tokens=actual_tokens,
-        cost_usd=result.cost_usd,
-        service="venice",
-        reason=body.task,
-        model=result.model,
-    )
+    await budget_record(result.cost_usd)
 
-    if not spent:
-        # Edge case: passed pre-flight but failed actual deduction (concurrent spend)
-        # Return the result anyway — we'd rather under-charge than fail after the AI call
+    # Deduct actual cost. try_spend takes nothing when it refuses, and the provider has
+    # already billed us, so then take what is left (record_spend floors at zero).
+    actual_tokens = dollars_to_tokens(result.cost_usd)
+    charge = {
+        "user_id": user.id,
+        "tokens": actual_tokens,
+        "cost_usd": result.cost_usd,
+        "service": "venice",
+        "reason": body.task,
+        "model": result.model,
+    }
+    if not await try_spend(email=user.email, **charge):
         logger.warning(
-            "Post-call token deduction failed for user %s (concurrent spend?). "
-            "AI call completed but tokens not charged. task=%s cost=$%.4f",
+            "Post-call charge refused for user %s, taking what is left. task=%s cost=$%.4f",
             user.id, body.task, result.cost_usd,
         )
+        await record_spend(**charge)
 
     balance = await get_balance(user.id)
 
@@ -177,64 +159,6 @@ async def ai_chat(
         model=result.model,
         input_tokens=result.input_tokens,
         output_tokens=result.output_tokens,
-        tokens_charged=round(actual_tokens, 1),
-        tokens_remaining=balance["total"],
-    )
-
-
-# ── Text-to-Speech ───────────────────────────────────────────────────
-
-
-@router.post("/api/ai/tts")
-async def ai_tts(
-    body: TTSRequest,
-    user: CurrentUser = Depends(get_current_user),
-) -> TTSResponse:
-    """Token-gated text-to-speech via OpenAI TTS.
-
-    Returns base64-encoded MP3 audio; caller decodes and plays/saves locally.
-    TTS cost is fully known from len(text), so pre-flight estimate equals
-    actual cost — no under-charge window like /chat has.
-    """
-    est_cost = estimate_tts_cost(len(body.text), body.model)
-    est_tokens = dollars_to_tokens(est_cost)
-
-    await _reject_if_insufficient(user.id, user.email, est_tokens, feature="TTS")
-
-    # Call OpenAI TTS
-    try:
-        result = await call_openai_tts(
-            text=body.text,
-            voice=body.voice,
-            model=body.model,
-            speed=body.speed,
-            instruction=body.instruction,
-        )
-    except (RuntimeError, httpx.HTTPStatusError, httpx.TransportError):
-        logger.exception("TTS provider error for user %s", user.id)
-        raise HTTPException(status_code=503, detail="TTS service unavailable")
-    except Exception:
-        logger.exception("Unexpected error calling TTS for user %s", user.id)
-        raise HTTPException(status_code=502, detail="TTS provider error")
-
-    # Deduct actual cost
-    actual_tokens = dollars_to_tokens(result.cost_usd)
-    await try_spend(
-        user_id=user.id,
-        email=user.email,
-        tokens=actual_tokens,
-        cost_usd=result.cost_usd,
-        service="openai_tts",
-        reason="tts",
-        model=result.model,
-    )
-
-    balance = await get_balance(user.id)
-
-    return TTSResponse(
-        audio_base64=base64.b64encode(result.audio_bytes).decode(),
-        model=result.model,
-        characters=result.characters,
         tokens_charged=round(actual_tokens, 1),
         tokens_remaining=balance["total"],
     )
@@ -266,11 +190,6 @@ async def available_models() -> dict:
             "default_model": VENICE_DEFAULT_MODEL,
             "cost_per_1m_input_usd": VENICE_COST_PER_1M_INPUT,
             "cost_per_1m_output_usd": VENICE_COST_PER_1M_OUTPUT,
-        },
-        "tts": {
-            "provider": "openai",
-            "models": list(TTS_COST_PER_1M_CHARS.keys()),
-            "default_model": "tts-1-hd",
         },
         "estimated_token_costs": estimates,
     }

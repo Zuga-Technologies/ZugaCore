@@ -355,11 +355,27 @@ async def issue_welcome_grant_if_new(user_id: str) -> bool:
 
 # ── Public API ────────────────────────────────────────────────────────
 
-async def can_spend(user_id: str, email: str, estimated_tokens: float = 0) -> bool:
+def _cap_room(balance: TokenBalance) -> float:
+    """Tokens left under the monthly cap, read the way _debit(capped=True) enforces it."""
+    if balance.monthly_cap_tokens is None:
+        return float("inf")
+    start = balance.cap_period_start
+    if start and start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    if start is None or datetime.now(timezone.utc) - start >= timedelta(days=30):
+        return balance.monthly_cap_tokens  # the next spend opens a fresh window
+    return balance.monthly_cap_tokens - (balance.cap_spent_tokens or 0)
+
+
+async def can_spend(
+    user_id: str, email: str, estimated_tokens: float = 0, *, capped: bool = False,
+) -> bool:
     """Check if a user has enough ZugaTokens for an operation.
 
     - Admins / unlimited emails: always True (verified against stored email)
     - Others: check total wallet balance >= estimated_tokens
+    - capped=True also applies the user's monthly spending cap. try_spend enforces that
+      cap AFTER the vendor has been paid, so a route that calls a vendor asks here first.
     WARNING: This is a non-atomic read. For spend operations, use try_spend()
     which holds a per-user lock across check+deduct to prevent TOCTOU races.
     """
@@ -389,6 +405,8 @@ async def can_spend(user_id: str, email: str, estimated_tokens: float = 0) -> bo
             + balance.sub_rollover
             + balance.purchased_tokens
         )
+        if capped:
+            total = min(total, _cap_room(balance))
 
         if estimated_tokens <= 0:
             # No estimate provided — just check they have any tokens at all
