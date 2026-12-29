@@ -139,6 +139,7 @@ async def _ledger(stripe_id):
 def test_new_api_subscription_checkout_then_renewal_then_failure(client):
     body = _post(client, "checkout.session.completed", {
         "id": "cs_new", "subscription": "sub_new", "customer": "cus_new",
+        "payment_status": "paid",
         "metadata": {"user_id": _USER, "type": "subscription", "tier": "starter"},
     }, "evt_new_1")
     assert body["status"] != "error", body
@@ -167,6 +168,7 @@ def test_new_api_subscription_checkout_then_renewal_then_failure(client):
 def test_legacy_invoice_shape_still_renews(client):
     _post(client, "checkout.session.completed", {
         "id": "cs_old", "subscription": "sub_old2", "customer": "cus_old",
+        "payment_status": "paid",
         "metadata": {"user_id": _USER, "type": "subscription", "tier": "starter"},
     }, "evt_old_1")
     body = _post(client, "invoice.paid", {
@@ -178,6 +180,7 @@ def test_legacy_invoice_shape_still_renews(client):
 def test_subscription_updated_takes_the_period_from_the_item(client):
     _post(client, "checkout.session.completed", {
         "id": "cs_upd", "subscription": "sub_upd", "customer": "cus_upd",
+        "payment_status": "paid",
         "metadata": {"user_id": _USER, "type": "subscription", "tier": "starter"},
     }, "evt_upd_1")
     later2 = LATER + 2_592_000
@@ -238,6 +241,8 @@ def prices(monkeypatch):
 def _subscribe(client, sub_id, tier="starter"):
     body = _post(client, "checkout.session.completed", {
         "id": f"cs_{sub_id}", "subscription": sub_id, "customer": "cus_x",
+        "payment_status": "paid",
+        "payment_status": "paid",
         "metadata": {"user_id": _USER, "type": "subscription", "tier": tier},
     }, f"evt_{sub_id}")
     assert body["status"] == "subscription_activated", body

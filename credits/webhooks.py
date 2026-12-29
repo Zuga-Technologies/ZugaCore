@@ -4,7 +4,10 @@ This is the ONLY place tokens are credited from Stripe events.
 Never credit tokens from the checkout endpoint or client-side calls.
 
 Handles:
-    checkout.session.completed  → First subscription payment OR one-time top-up
+    checkout.session.completed  → First subscription payment OR one-time top-up,
+                                  only once the money has arrived
+    checkout.session.async_payment_succeeded → the same, for delayed payment methods
+    checkout.session.async_payment_failed    → delayed payment bounced: no tokens
     invoice.paid                → Recurring subscription renewal
     customer.subscription.updated → Tier changes, cancellation scheduling
     customer.subscription.deleted → Subscription fully ended
@@ -22,10 +25,12 @@ from fastapi import HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from core.auth.models import UserRecord
 from core.credits.manager import (
     add_purchased_tokens,
     add_subscription_tokens,
     claw_back_purchased_tokens,
+    claw_back_subscription_tokens,
     grant_tokens,
     store_autotopup_pm,
 )
@@ -33,6 +38,7 @@ from core.credits.models import Subscription, TokenTransaction
 from core.credits.stripe_service import (
     SUBSCRIPTION_TIERS,
     TOPUP_PACKS,
+    cancel_now,
 )
 from core.database.session import get_session
 
@@ -180,6 +186,13 @@ async def _credit_once(
         raise
 
 
+async def _account_exists(user_id: str) -> bool:
+    async with get_session() as session:
+        return await session.scalar(
+            select(UserRecord.id).where(UserRecord.id == user_id)
+        ) is not None
+
+
 # ── Main Entry Point ─────────────────────────────────────────────────
 
 async def handle_stripe_webhook(request: Request) -> dict:
@@ -222,10 +235,11 @@ async def handle_stripe_webhook(request: Request) -> dict:
 # ── Event Handlers ───────────────────────────────────────────────────
 
 async def _handle_checkout_completed(session: dict) -> dict:
-    """Handle checkout.session.completed — credit tokens for first payment or top-up.
+    """Handle checkout.session.completed and .async_payment_succeeded.
 
-    For subscriptions: creates the Subscription record and credits first cycle tokens.
-    For top-ups: credits purchased tokens immediately.
+    Tokens are credited only once Stripe says the money is in (hm-#1263): a bank
+    debit completes checkout as "unpaid" and pays, or bounces, days later. Both
+    events claim the same ledger key, so the tokens arrive exactly once.
     """
     metadata = session.get("metadata", {})
     user_id = metadata.get("user_id")
@@ -235,13 +249,77 @@ async def _handle_checkout_completed(session: dict) -> dict:
         logger.error("Checkout completed without user_id in metadata: %s", session.get("id"))
         return {"status": "error", "reason": "missing user_id"}
 
-    if payment_type == "subscription":
-        return await _activate_subscription(session, metadata)
-    elif payment_type == "topup":
-        return await _credit_topup(session, metadata)
-    else:
+    if payment_type not in ("subscription", "topup"):
         logger.warning("Unknown checkout type: %s", payment_type)
         return {"status": "ignored", "reason": "unknown checkout type"}
+
+    if not await _account_exists(user_id):
+        # Deleted since the checkout was opened: stop the plan, write nothing back.
+        if session.get("subscription"):
+            cancel_now(session["subscription"])
+        logger.error(
+            "ALERT payment for an account that no longer exists, nothing credited, "
+            "refund by hand: checkout=%s user=%s", session.get("id"), user_id,
+        )
+        return {"status": "ignored", "reason": "account deleted"}
+
+    # "no_payment_required" is a 100% discount or a trial: nothing is owed.
+    if session.get("payment_status") not in ("paid", "no_payment_required"):
+        if payment_type == "subscription":
+            await _record_pending_subscription(session, metadata)
+        logger.info("Checkout %s not paid yet, no tokens until it is", session.get("id"))
+        return {"status": "awaiting_payment"}
+
+    if payment_type == "subscription":
+        return await _activate_subscription(session, metadata)
+    return await _credit_topup(session, metadata)
+
+
+async def _record_pending_subscription(session: dict, metadata: dict) -> None:
+    """Note a plan whose first payment has not cleared, without giving anything.
+
+    The row stops a second plan being bought meanwhile (hm-#1360) and lets account
+    deletion find this one. An open plan's row is left alone.
+    """
+    tier = metadata.get("tier")
+    if tier not in SUBSCRIPTION_TIERS:
+        return
+    async with get_session() as db:
+        sub = (await db.execute(
+            select(Subscription).where(Subscription.user_id == metadata["user_id"])
+        )).scalar_one_or_none()
+        if sub is None:
+            sub = Subscription(user_id=metadata["user_id"])
+            db.add(sub)
+        elif sub.status not in ("expired", "cancelled"):
+            return
+        sub.tier = tier
+        sub.stripe_sub_id = session.get("subscription")
+        sub.stripe_cust_id = session.get("customer")
+        sub.status = "pending"
+        sub.tokens_per_cycle = SUBSCRIPTION_TIERS[tier]["tokens"]
+
+
+async def _handle_async_payment_failed(session: dict) -> dict:
+    """A delayed payment bounced. Nothing was credited; end the unpaid plan.
+
+    Cancelled rather than left to retry: a later success on this first invoice
+    would take money that no handler turns into tokens.
+    """
+    stripe_sub_id = session.get("subscription")
+    if stripe_sub_id:
+        cancel_now(stripe_sub_id)
+        async with get_session() as db:
+            sub = (await db.execute(
+                select(Subscription).where(
+                    Subscription.stripe_sub_id == stripe_sub_id,
+                    Subscription.status.in_(("pending", "past_due")),  # invoice.payment_failed may land first
+                )
+            )).scalar_one_or_none()
+            if sub:
+                sub.status = "expired"
+    logger.warning("Delayed payment failed for checkout %s", session.get("id"))
+    return {"status": "payment_failed"}
 
 
 async def _activate_subscription(session: dict, metadata: dict) -> dict:
@@ -481,8 +559,8 @@ async def _handle_subscription_updated(subscription: dict) -> dict:
             sub.status = "cancelling"
         elif status == "past_due":
             sub.status = "past_due"
-        elif status == "active":
-            sub.status = "active"
+        elif status == "active" and sub.status != "pending":
+            sub.status = "active"  # "pending" waits for the money, not for this
 
         # Check for tier change regardless of status. A past_due user who
         # upgrades via the Stripe Dashboard should still have the tier recorded
@@ -566,10 +644,72 @@ async def _mark_past_due(stripe_sub_id: str | None) -> dict:
     return {"status": "ignored", "reason": "subscription not found"}
 
 
+async def _ledger_row(stripe_id: str, tx_type: str) -> TokenTransaction | None:
+    async with get_session() as session:
+        return (await session.execute(
+            select(TokenTransaction).where(
+                TokenTransaction.stripe_id == stripe_id,
+                TokenTransaction.type == tx_type,
+            ).limit(1)
+        )).scalar_one_or_none()
+
+
+def _charge_invoice_id(charge: dict) -> str | None:
+    """The invoice a charge paid: charge.invoice on old API versions, else ask Stripe."""
+    invoice = _field(charge, "invoice")
+    if not invoice:
+        _init_stripe()
+        found = stripe.InvoicePayment.list(
+            payment={"type": "payment_intent", "payment_intent": charge["payment_intent"]}, limit=1,
+        )
+        data = _field(found, "data") or []
+        invoice = _field(data[0], "invoice") if len(data) else None
+    if invoice and not isinstance(invoice, str):
+        invoice = _field(invoice, "id")
+    return invoice or None
+
+
+async def _claw_back_subscription(charge: dict, refund_fraction: float, idempotency_id: str, reason: str) -> dict:
+    """Refund or dispute of a plan payment: take back that cycle's tokens (hm-#1263).
+
+    The ledger keys a first cycle on the subscription id (its bonus on bonus_<id>)
+    and a renewal on the invoice id. A Stripe error raises, so Stripe redelivers.
+    """
+    not_found = {"status": "ignored", "reason": "original purchase not found"}
+    invoice_id = _charge_invoice_id(charge)
+    if not invoice_id:
+        return not_found
+    _init_stripe()
+    invoice = stripe.Invoice.retrieve(invoice_id)
+    stripe_sub_id = _invoice_subscription_id(invoice)
+    if not stripe_sub_id:
+        return not_found
+
+    first = _field(invoice, "billing_reason") == "subscription_create"
+    cycle = await _ledger_row(stripe_sub_id if first else invoice_id, "subscription")
+    if not cycle:
+        return not_found
+    bonus = await _ledger_row(f"bonus_{stripe_sub_id}", "grant") if first else None
+
+    result = await _credit_once(
+        idempotency_id, "refund",
+        lambda: claw_back_subscription_tokens(
+            cycle.user_id,
+            cycle.amount * refund_fraction,
+            (bonus.amount if bonus else 0) * refund_fraction,
+            stripe_id=idempotency_id,
+            reason=reason,
+        ),
+    )
+    if result is None:
+        return {"status": "already_processed"}
+    return {"status": reason, "user_id": cycle.user_id, "tokens_clawed_back": result["tokens_clawed_back"]}
+
+
 async def _claw_back_for_charge(charge: dict, refund_fraction: float, idempotency_id: str, reason: str) -> dict:
-    """Find the original top-up purchase by payment_intent and deduct
-    `refund_fraction` of the originally-credited tokens. Shared between
-    refund and dispute handlers."""
+    """Find what this payment bought and deduct `refund_fraction` of the tokens
+    credited for it: a top-up by its payment_intent, else a plan cycle by its
+    invoice. Shared between refund and dispute handlers."""
     payment_intent = charge.get("payment_intent")
     if not payment_intent:
         return {"status": "ignored", "reason": "no payment_intent on charge"}
@@ -578,21 +718,12 @@ async def _claw_back_for_charge(charge: dict, refund_fraction: float, idempotenc
         logger.info("Duplicate %s webhook skipped: %s", reason, idempotency_id)
         return {"status": "already_processed"}
 
-    async with get_session() as session:
-        result = await session.execute(
-            select(TokenTransaction).where(
-                TokenTransaction.stripe_id == payment_intent,
-                TokenTransaction.type == "purchase",
-            ).limit(1)
-        )
-        original = result.scalar_one_or_none()
-
+    original = await _ledger_row(payment_intent, "purchase")
     if not original:
-        # Subscription refunds use invoice IDs, not payment_intent IDs — those
-        # currently fall through to admin-grant. Top-up refunds always have a
-        # matching purchase row.
-        logger.warning("%s for unknown payment_intent: %s", reason, payment_intent)
-        return {"status": "ignored", "reason": "original purchase not found"}
+        result = await _claw_back_subscription(charge, refund_fraction, idempotency_id, reason)
+        if result["status"] == "ignored":
+            logger.warning("%s for unknown payment_intent: %s", reason, payment_intent)
+        return result
 
     tokens_to_claw_back = original.amount * refund_fraction
     if tokens_to_claw_back <= 0:
@@ -715,6 +846,8 @@ async def _handle_setup_intent_succeeded(setup_intent: dict) -> dict:
     pm_id = setup_intent.get("payment_method")
     if not (user_id and customer_id and pm_id):
         return {"status": "ignored", "reason": "missing user/customer/payment_method"}
+    if not await _account_exists(user_id):
+        return {"status": "ignored", "reason": "account deleted"}
     await store_autotopup_pm(user_id, customer_id, pm_id)
     return {"status": "autotopup_pm_saved", "user_id": user_id}
 
@@ -739,6 +872,9 @@ async def _handle_payment_intent_succeeded(payment_intent: dict) -> dict:
     if pi_id and await _already_processed(pi_id, "purchase"):
         logger.info("Duplicate autotopup PI skipped: %s", pi_id)
         return {"status": "already_processed"}
+    if not await _account_exists(user_id):
+        logger.error("ALERT auto top-up for a deleted account, refund by hand: pi=%s", pi_id)
+        return {"status": "ignored", "reason": "account deleted"}
     tokens = TOPUP_PACKS[pack]["tokens"]
     credited = await _credit_once(
         pi_id, "purchase",
@@ -755,6 +891,8 @@ async def _handle_payment_intent_succeeded(payment_intent: dict) -> dict:
 
 _EVENT_HANDLERS = {
     "checkout.session.completed": _handle_checkout_completed,
+    "checkout.session.async_payment_succeeded": _handle_checkout_completed,
+    "checkout.session.async_payment_failed": _handle_async_payment_failed,
     "invoice.paid": _handle_invoice_paid,
     "customer.subscription.updated": _handle_subscription_updated,
     "customer.subscription.deleted": _handle_subscription_deleted,

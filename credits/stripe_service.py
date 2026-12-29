@@ -280,6 +280,11 @@ def _already_subscribed_message(sub: Subscription) -> str:
             f"You already have an active {sub.tier} subscription. To change or cancel it, "
             "open Manage billing. You can also buy a top-up instead."
         )
+    if sub.status == "pending":
+        return (
+            f"Your {sub.tier} plan is waiting for its first payment to clear. Tokens arrive "
+            "when it does. A second plan would bill you twice."
+        )
     if sub.status == "cancelling":
         return (
             f"Your {sub.tier} plan is set to cancel but has not ended yet. Open Manage billing "
@@ -470,6 +475,59 @@ async def cancel_subscription(user_id: str) -> dict:
         "effective_date": sub.current_period_end.isoformat() if sub.current_period_end else None,
         "message": "Subscription will cancel at the end of the current billing period",
     }
+
+
+def cancel_now(sub_id: str) -> None:
+    """Cancel one Stripe subscription at once, with no refund. Safe to repeat."""
+    _init_stripe()
+    if stripe.Subscription.retrieve(sub_id).status not in ("canceled", "incomplete_expired"):
+        stripe.Subscription.cancel(sub_id)
+        logger.info("Cancelled Stripe subscription %s", sub_id)
+
+
+async def cancel_for_deletion(user_id: str, email: str) -> None:
+    """Stop every Stripe charge for an account that is about to be deleted.
+
+    Cancels at once, not at period end: the account and its tokens are going.
+    Looks at Stripe too, not only at our one row per user, so a plan our table
+    never recorded is found. Raises if any of it could not be confirmed, and the
+    caller must then keep the account.
+    """
+    async with get_session() as session:
+        rows = (await session.execute(
+            select(Subscription).where(Subscription.user_id == user_id)
+        )).scalars().all()
+        autotopup_customer = await session.scalar(
+            select(TokenBalance.autotopup_cust_id).where(TokenBalance.user_id == user_id)
+        )
+    sub_ids = {r.stripe_sub_id for r in rows if r.stripe_sub_id and r.status not in _FINISHED_STATUSES}
+    customers = {r.stripe_cust_id for r in rows if r.stripe_cust_id}
+    if autotopup_customer:
+        customers.add(autotopup_customer)
+
+    if not os.environ.get("STRIPE_SECRET_KEY", "").strip():
+        if sub_ids:
+            raise RuntimeError("STRIPE_SECRET_KEY is not set and a subscription is open")
+        return  # payments were never set up here
+    _init_stripe()
+
+    for customer in stripe.Customer.list(email=email, limit=100).auto_paging_iter():
+        try:
+            owner = customer.metadata["user_id"] if customer.metadata else None
+        except (KeyError, AttributeError):
+            owner = None
+        if owner == user_id:
+            customers.add(customer.id)
+
+    for customer_id in customers:
+        # A checkout still open in another tab would start billing after the deletion.
+        for checkout in stripe.checkout.Session.list(customer=customer_id, status="open").auto_paging_iter():
+            stripe.checkout.Session.expire(checkout.id)
+        for sub in stripe.Subscription.list(customer=customer_id, status="all", limit=100).auto_paging_iter():
+            sub_ids.add(sub.id)
+
+    for sub_id in sub_ids:
+        cancel_now(sub_id)
 
 
 async def get_subscription_status(user_id: str) -> dict | None:

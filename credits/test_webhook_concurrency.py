@@ -59,6 +59,7 @@ def _topup(pi: str = "pi_race") -> dict:
     return _event("checkout.session.completed", {
         "id": "cs_race",
         "payment_intent": pi,
+        "payment_status": "paid",
         "metadata": {"user_id": _USER, "type": "topup", "pack": "starter"},
     })
 
@@ -75,6 +76,7 @@ def _subscription_checkout(sub_id: str = "sub_race", tier: str = "starter") -> d
         "id": "cs_sub",
         "subscription": sub_id,
         "customer": "cus_race",
+        "payment_status": "paid",
         "metadata": {"user_id": _USER, "type": "subscription", "tier": tier},
     })
 
@@ -160,7 +162,7 @@ def _statuses(responses: list[httpx.Response]) -> list[str]:
 @pytest.fixture
 def in_real_db(tmp_path, monkeypatch):
     """Run an async scenario against a file-backed DB built by the real init_db()."""
-    import core.auth.models  # noqa: F401 — register users table
+    from core.auth.models import UserRecord
 
     monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", _SECRET)
 
@@ -171,6 +173,9 @@ def in_real_db(tmp_path, monkeypatch):
                 if prepare:
                     await prepare()
                 await init_db()
+                async with get_session() as s:  # payments need an account (hm-#1334)
+                    if await s.get(UserRecord, _USER) is None:
+                        s.add(UserRecord(id=_USER, email="race@example.com"))
                 return await scenario()
             finally:
                 await get_engine().dispose()

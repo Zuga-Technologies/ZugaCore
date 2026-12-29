@@ -798,6 +798,46 @@ async def claw_back_purchased_tokens(
     return {"tokens_clawed_back": actual, "new_total": total}
 
 
+async def claw_back_subscription_tokens(
+    user_id: str,
+    cycle_tokens: float,
+    bonus_tokens: float,
+    stripe_id: str,
+    reason: str = "stripe_refund",
+) -> dict:
+    """Take back a refunded cycle: its tokens, and the signup bonus if it was the first.
+
+    The cycle's tokens come out of this cycle's bucket, then the rolled-over one;
+    the bonus was paid into the purchased bucket. Floors at zero, like a top-up
+    refund. One ledger row, keyed on the refund or dispute id.
+    """
+    async with get_session() as session:
+        balance = await _get_or_create_balance(session, user_id)
+        taken, total = [], _wallet_total(balance)
+        for tokens, buckets in (
+            (cycle_tokens, (("subscription", "sub_tokens"), ("subscription_rollover", "sub_rollover"))),
+            (bonus_tokens, (("purchased", "purchased_tokens"),)),
+        ):
+            if tokens > 0:
+                deductions, total = await _debit(
+                    session, balance, tokens, require_full=False, buckets=buckets, warn_short=False,
+                )
+                taken += deductions
+        actual = sum(d["amount"] for d in taken)
+        session.add(TokenTransaction(
+            user_id=user_id,
+            type="refund",
+            amount=-actual,
+            source="subscription",
+            reason=reason,
+            stripe_id=stripe_id,
+            balance_after=total,
+        ))
+
+    logger.info("Clawed back %s subscription tokens from user %s (stripe: %s)", actual, user_id, stripe_id)
+    return {"tokens_clawed_back": actual, "new_total": total}
+
+
 async def add_subscription_tokens(user_id: str, tokens: float, stripe_id: str | None = None) -> dict:
     """Allocate subscription tokens for a billing cycle.
 

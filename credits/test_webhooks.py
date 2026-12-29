@@ -58,6 +58,7 @@ def _topup_event(
                 "id": "cs_test_001",
                 "object": "checkout.session",
                 "payment_intent": payment_intent,
+                "payment_status": "paid",
                 "metadata": {
                     "user_id": user_id,
                     "type": "topup",
@@ -293,8 +294,11 @@ def test_refund_floors_at_zero_when_already_spent(client):
     assert bal_after >= 0  # never negative
 
 
-def test_refund_for_unknown_payment_intent_is_ignored(client):
-    """Refund event for a payment we never recorded → ignored, no error."""
+def test_refund_for_unknown_payment_intent_is_ignored(client, monkeypatch):
+    """Refund event for a payment we never recorded → ignored, no error. Stripe is
+    asked first whether it paid a plan invoice (hm-#1263); it did not."""
+    monkeypatch.setattr(webhooks, "_init_stripe", lambda: None)
+    monkeypatch.setattr(webhooks.stripe.InvoicePayment, "list", lambda **kw: {"data": []})
     body = _post(client, _refund_event(payment_intent="pi_never_seen"))
     assert body["status"] == "ignored"
 

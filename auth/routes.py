@@ -1174,6 +1174,8 @@ async def find_sign_ins(record) -> list[str]:
 async def _hard_delete_user(record) -> dict:
     """Hard-delete a user from SuperTokens Core, the app DB and everything a hook covers.
 
+    First billing is stopped (account_deletion.stop_billing); if that cannot be
+    done the answer is 409 and nothing is touched.
     Order: revoke sessions, then account_deletion.delete_person_data(): files,
     rows, sign-ins, and the users row last. There is no soft delete. If any part
     fails, the sign-ins and users row stay and the manifest says so in `failed`,
@@ -1181,7 +1183,9 @@ async def _hard_delete_user(record) -> dict:
 
     Returns a manifest of exactly what was removed, kept and missed.
     """
-    from core.auth.account_deletion import Person, delete_person_data
+    from core.auth.account_deletion import (
+        BillingNotStopped, Person, delete_person_data, stop_billing,
+    )
     from core.auth.repository import _parse_allowed_emails
 
     manifest: dict = {
@@ -1201,6 +1205,12 @@ async def _hard_delete_user(record) -> dict:
         logger.error("Failed to look up sign-ins for %s: %s", record.email, exc)
         raise HTTPException(status_code=502, detail=f"SuperTokens lookup failed: {exc}. Nothing was deleted.")
 
+    person = Person(record.id, record.email, tuple(sign_ins))
+    try:
+        await stop_billing(person)
+    except BillingNotStopped as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
     # Kick any open logins first, so nothing new is written while we delete.
     for sign_in in sign_ins:
         try:
@@ -1218,9 +1228,7 @@ async def _hard_delete_user(record) -> dict:
             manifest["sign_ins_deleted"] += 1
         manifest["supertokens_deleted"] = bool(sign_ins)
 
-    manifest.update(await delete_person_data(
-        Person(record.id, record.email, tuple(sign_ins)), delete_sign_ins
-    ))
+    manifest.update(await delete_person_data(person, delete_sign_ins))
     return manifest
 
 

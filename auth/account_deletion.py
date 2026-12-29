@@ -381,6 +381,62 @@ async def _run_hooks(person: Person, preview: bool, result: dict) -> None:
             result["failed"][name] = f"{type(exc).__name__}: {exc}"
 
 
+# ── Billing: stopped before anything is deleted (hm-#1334) ───────────────
+
+
+class BillingNotStopped(Exception):
+    """A payment company may still charge this person. The message is for them."""
+
+
+# Stripe: cancelled here, at once, with no refund.
+async def _stop_stripe(person: Person, tables: dict[str, list[str]]) -> None:
+    if "subscription" not in tables:
+        return  # a host without ZugaTokens has nothing to bill
+    from core.credits.stripe_service import cancel_for_deletion
+
+    try:
+        await cancel_for_deletion(person.id, person.email)
+    except Exception as exc:
+        logger.exception("Account deletion: Stripe cancel failed for user %s", person.id)
+        raise BillingNotStopped(
+            "Nothing was deleted: we could not cancel your subscription just now. "
+            "Please try again later, or contact us."
+        ) from exc
+
+
+# Tebex (Ludus): we cannot cancel it from here, so a plan that will still renew
+# blocks the deletion. expires_at is set once Tebex says a cancel was asked for.
+_TEBEX_STILL_BILLING = (
+    "{user_id} AND status = 'active' AND tier <> 'free' "
+    "AND tebex_transaction_id IS NOT NULL AND expires_at IS NULL"
+)
+
+
+async def _stop_tebex(person: Person, tables: dict[str, list[str]], session) -> None:
+    if "gamer_subscription" not in tables:
+        return
+    sql, binds = _sql(f"SELECT COUNT(*) FROM gamer_subscription WHERE {_TEBEX_STILL_BILLING}", person)
+    if (await session.execute(text(sql), binds)).scalar_one():
+        raise BillingNotStopped(
+            "Nothing was deleted: you have a Ludus plan that Tebex would keep charging. "
+            "Cancel it first with the link in your Tebex receipt email, then delete your account."
+        )
+
+
+async def stop_billing(person: Person) -> None:
+    """Make sure nobody keeps charging this person. Raises BillingNotStopped.
+
+    Call it before deleting anything. Tebex is checked first: it can only refuse,
+    and a refusal must not come after Stripe has already cancelled.
+    """
+    from core.database.session import get_session
+
+    async with get_session() as session:
+        tables = await _read_schema(session)
+        await _stop_tebex(person, tables, session)
+    await _stop_stripe(person, tables)
+
+
 # ── Running it ───────────────────────────────────────────────────────────
 
 
