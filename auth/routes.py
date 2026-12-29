@@ -385,6 +385,64 @@ async def _send_verification_link(email: str) -> bool:
         return False
 
 
+# What a person is told when there is no password sign-in to change.
+_NO_PASSWORD_SIGN_IN = (
+    "No password was set: this account does not sign in with a password. "
+    "Use the sign-in button you used before (for example Google)."
+)
+
+
+async def _set_password(st_user_id: str, password: str) -> None:
+    """Set the password of an existing sign-in user, or raise.
+
+    The library answers with a result, without raising, when it changes
+    nothing (hm-#1384, hm-#1259), so only its Ok counts as success.
+    """
+    from supertokens_python.recipe.emailpassword.asyncio import update_email_or_password
+    from supertokens_python.recipe.emailpassword.interfaces import (
+        PasswordPolicyViolationError,
+        UnknownUserIdError,
+        UpdateEmailOrPasswordOkResult,
+    )
+
+    result = await update_email_or_password(
+        recipe_user_id=RecipeUserId(st_user_id), password=password,
+    )
+    if isinstance(result, PasswordPolicyViolationError):
+        raise HTTPException(status_code=400, detail=result.failure_reason)
+    if isinstance(result, UnknownUserIdError):  # e.g. a Google / GitHub sign-in
+        raise HTTPException(status_code=409, detail=_NO_PASSWORD_SIGN_IN)
+    if not isinstance(result, UpdateEmailOrPasswordOkResult):
+        logger.error("[password] update refused for %s: %s", st_user_id, type(result).__name__)
+        raise HTTPException(status_code=502, detail="The password was not changed. Try again.")
+
+
+async def _create_password_sign_in(email: str, password: str) -> str:
+    """Give a users row that has no sign-in a password one; return its id.
+
+    Only reset_password calls this, after the emailed link proved the mailbox.
+    Same invite check as /register.
+    """
+    await _check_invite(email)
+
+    result = await sign_up("public", email, password)
+    if not isinstance(result, EmailAlreadyExistsError):
+        return result.user.id
+
+    # A password sign-in for the address exists but no row points at it. The
+    # mailbox owner takes it over, with the password they just chose.
+    from supertokens_python.asyncio import list_users_by_account_info
+    from supertokens_python.types.base import AccountInfoInput
+
+    for account in await list_users_by_account_info("public", AccountInfoInput(email=email)):
+        for method in account.login_methods:
+            if method.recipe_id == "emailpassword" and (method.email or "").lower() == email:
+                st_user_id = method.recipe_user_id.get_as_string()
+                await _set_password(st_user_id, password)
+                return st_user_id
+    raise HTTPException(status_code=409, detail="No password was set. Contact support.")
+
+
 # ── Endpoints ──────────────────────────────────────────────────────
 
 @router.get("/config", response_model=AuthConfigResponse)
@@ -589,22 +647,40 @@ async def admin_mint_reset_link(
 
 @router.post("/reset-password", response_model=MessageResponse)
 async def reset_password(body: ResetPasswordRequest) -> MessageResponse:
-    """Consume a reset token and set a new password. Force-logs out all sessions."""
+    """Consume a reset token and set a new password. Force-logs out all sessions.
+
+    Says "Password reset" only when a password was really set (hm-#1259).
+    Everything past the token check is told only to whoever holds the emailed
+    link, so it reveals nothing about which addresses have accounts.
+    """
     from core.auth.email_token_store import consume_email_token
-    from supertokens_python.recipe.emailpassword.asyncio import update_email_or_password
+    from supertokens_python.recipe.emailpassword.utils import default_password_validator
+
+    # The password rule first: a refused password must not use up the link.
+    problem = await default_password_validator(body.password, "public")
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
 
     email = await consume_email_token(body.token, "reset")
     if email is None:
         raise HTTPException(status_code=400, detail="Invalid or expired reset link")
 
+    await refuse_if_org_managed(email)  # signs in through the organisation only
     record = await get_user_by_email(email)
-    if record and record.supertokens_user_id:
-        await update_email_or_password(
-            recipe_user_id=RecipeUserId(record.supertokens_user_id),
-            password=body.password,
+    if record is None:
+        raise HTTPException(
+            status_code=400,
+            detail="No password was set: there is no account for this address. Use Sign up.",
         )
-        await revoke_all_sessions_for_user(record.supertokens_user_id)
 
+    st_user_id = record.supertokens_user_id
+    if st_user_id:
+        await _set_password(st_user_id, body.password)
+    else:
+        st_user_id = await _create_password_sign_in(email, body.password)
+        await link_supertokens_id(email, st_user_id)
+
+    await revoke_all_sessions_for_user(st_user_id)
     await set_email_verified(email)
 
     return MessageResponse(message="Password reset — you can now log in with your new password.")
@@ -1049,8 +1125,7 @@ async def change_password(
     if not st_id:
         raise HTTPException(status_code=400, detail="Password change not available for this account")
 
-    from supertokens_python.recipe.emailpassword.asyncio import update_email_or_password
-    await update_email_or_password(recipe_user_id=st_id, password=body.new_password)
+    await _set_password(st_id, body.new_password)
 
     return MessageResponse(message="Password updated successfully.")
 

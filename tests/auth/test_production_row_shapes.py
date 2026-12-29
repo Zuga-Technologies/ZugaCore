@@ -40,6 +40,7 @@ def prod(db, monkeypatch):
     import supertokens_python.recipe.emailpassword.asyncio as ep_asyncio
     from supertokens_python.recipe.emailpassword.interfaces import (
         EmailAlreadyExistsError,
+        UpdateEmailOrPasswordOkResult,
         WrongCredentialsError,
     )
     from supertokens_python.recipe.thirdparty.interfaces import (
@@ -95,7 +96,7 @@ def prod(db, monkeypatch):
         w.resets_sent.append((email, token))
 
     async def update_email_or_password(**kwargs):
-        return None
+        return UpdateEmailOrPasswordOkResult()
 
     async def revoke_all_sessions_for_user(user_id):
         return []
@@ -261,7 +262,7 @@ def test_C_password_login_asks_for_verification_and_forgot_password_gets_them_in
     prod.db.run_until_complete(prod.routes.forgot_password(prod.routes.ForgotPasswordRequest(email=C)))
     ((_, reset_token),) = prod.resets_sent
     prod.db.run_until_complete(prod.routes.reset_password(
-        prod.routes.ResetPasswordRequest(token=reset_token, password="a new password")))
+        prod.routes.ResetPasswordRequest(token=reset_token, password="a new password 1")))
 
     assert password_login(prod, C, ip=2).user["id"] == "c"
 
@@ -335,7 +336,7 @@ def _forgot_and_reset(w, email):
     w.db.run_until_complete(w.routes.forgot_password(w.routes.ForgotPasswordRequest(email=email)))
     ((_, reset_token),) = [r for r in w.resets_sent if r[0] == email]
     w.db.run_until_complete(w.routes.reset_password(
-        w.routes.ResetPasswordRequest(token=reset_token, password="a new password")))
+        w.routes.ResetPasswordRequest(token=reset_token, password="a new password 1")))
 
 
 def test_register_on_a_pre_made_row_linked_to_nobody_still_works(prod, monkeypatch):
