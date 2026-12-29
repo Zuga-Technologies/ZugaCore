@@ -219,3 +219,82 @@ def test_disputed_subscription_payment_takes_the_cycle_back(client, vendor):
 
     assert body["status"] == "dispute", body
     assert _wallet() == {"sub": 0, "purchased": 0}
+
+
+# ── a dead plan stays dead ──────────────────────────────────────────────
+
+
+def test_a_redelivered_unpaid_checkout_does_not_revive_a_bounced_plan(client, vendor):
+    from core.credits.models import Subscription
+
+    _post(client, "checkout.session.completed", _plan("unpaid"))
+    _post(client, "checkout.session.async_payment_failed", _plan("unpaid"))
+
+    _post(client, "checkout.session.completed", _plan("unpaid"))
+
+    assert [r.status for r in _rows(Subscription, user_id=_USER)] == ["expired"]
+
+
+def test_an_older_dead_plan_does_not_replace_a_newer_row(client, vendor):
+    from core.credits.models import Subscription
+
+    _post(client, "checkout.session.completed", _plan("unpaid", sub="sub_old"))
+    _post(client, "checkout.session.async_payment_failed", _plan("unpaid", sub="sub_old"))
+    _post(client, "checkout.session.completed", _plan("unpaid", sub="sub_new"))
+    _post(client, "checkout.session.async_payment_failed", _plan("unpaid", sub="sub_new"))
+
+    _post(client, "checkout.session.completed", _plan("unpaid", sub="sub_old"))
+
+    assert [(r.stripe_sub_id, r.status) for r in _rows(Subscription, user_id=_USER)] == [("sub_new", "expired")]
+
+
+def test_no_pending_row_for_a_plan_stripe_already_ended(client, vendor):
+    from core.credits.models import Subscription
+
+    vendor.cancelled.append("sub_1")  # ended at Stripe before we ever heard of it
+
+    _post(client, "checkout.session.completed", _plan("unpaid"))
+
+    assert _rows(Subscription, user_id=_USER) == []
+
+
+# ── never take back more than a payment gave ────────────────────────────
+
+
+def _dispute(pi, dispute_id="dp_1"):
+    return {"id": dispute_id, "object": "dispute", "charge": f"ch_{pi}", "payment_intent": pi}
+
+
+def test_part_refund_then_dispute_takes_a_topup_back_only_once(client, vendor):
+    _post(client, "checkout.session.completed", _topup("paid", pi="pi_a"))
+    _post(client, "checkout.session.completed", {**_topup("paid", pi="pi_b"), "id": "cs_b"})
+    assert _wallet()["purchased"] == 2 * _PACK
+
+    _post(client, "charge.refunded", _refund("pi_a", refunded=500))
+    body = _post(client, "charge.dispute.created", _dispute("pi_a"))
+
+    assert body["tokens_clawed_back"] == _PACK / 2
+    assert _wallet()["purchased"] == _PACK  # the other purchase is untouched
+
+
+def test_part_refund_then_dispute_takes_a_plan_cycle_back_only_once(client, vendor):
+    _bought_a_plan(client, vendor)
+    _post(client, "invoice.paid", vendor.invoices["in_renew"])
+
+    _post(client, "charge.refunded", _refund("pi_renew", refunded=500))
+    body = _post(client, "charge.dispute.created", _dispute("pi_renew"))
+
+    assert body["tokens_clawed_back"] == _TIER / 2
+    assert _wallet() == {"sub": _TIER, "purchased": _BONUS}
+
+
+def test_part_refund_then_dispute_splits_a_first_cycle_and_its_bonus(client, vendor):
+    _bought_a_plan(client, vendor)
+    _post(client, "invoice.paid", vendor.invoices["in_renew"])
+    _post(client, "checkout.session.completed", _topup("paid", pi="pi_other"))
+
+    _post(client, "charge.refunded", _refund("pi_first", refunded=500))
+    body = _post(client, "charge.dispute.created", _dispute("pi_first"))
+
+    assert body["tokens_clawed_back"] == (_TIER + _BONUS) / 2
+    assert _wallet() == {"sub": _TIER, "purchased": _PACK}  # only the first payment's tokens went

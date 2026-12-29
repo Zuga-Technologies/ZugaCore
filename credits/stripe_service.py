@@ -477,21 +477,46 @@ async def cancel_subscription(user_id: str) -> dict:
     }
 
 
-def cancel_now(sub_id: str) -> None:
-    """Cancel one Stripe subscription at once, with no refund. Safe to repeat."""
+def _is_missing(exc: Exception) -> bool:
+    """Stripe's "that does not exist": nothing there can be billing anybody."""
+    return isinstance(exc, stripe.InvalidRequestError) and exc.code == "resource_missing"
+
+
+def subscription_has_ended(sub_id: str) -> bool:
+    """True when Stripe will never charge this subscription again."""
     _init_stripe()
-    if stripe.Subscription.retrieve(sub_id).status not in ("canceled", "incomplete_expired"):
-        stripe.Subscription.cancel(sub_id)
-        logger.info("Cancelled Stripe subscription %s", sub_id)
+    try:
+        return stripe.Subscription.retrieve(sub_id).status in ("canceled", "incomplete_expired")
+    except stripe.InvalidRequestError as exc:
+        if not _is_missing(exc):
+            raise
+        logger.warning("Stripe does not know subscription %s", sub_id)
+        return True
 
 
-async def cancel_for_deletion(user_id: str, email: str) -> None:
+def cancel_now(sub_id: str) -> bool:
+    """Cancel one Stripe subscription at once, with no refund. Safe to repeat.
+
+    True if this call cancelled it, False if there was nothing left to cancel.
+    """
+    if subscription_has_ended(sub_id):
+        return False
+    stripe.Subscription.cancel(sub_id)
+    logger.info("Cancelled Stripe subscription %s", sub_id)
+    return True
+
+
+async def cancel_for_deletion(user_id: str, email: str, cancelled: list[str]) -> None:
     """Stop every Stripe charge for an account that is about to be deleted.
 
     Cancels at once, not at period end: the account and its tokens are going.
     Looks at Stripe too, not only at our one row per user, so a plan our table
     never recorded is found. Raises if any of it could not be confirmed, and the
-    caller must then keep the account.
+    caller must then keep the account. Each plan cancelled here is added to
+    `cancelled`, so the caller can say so even when a later step fails.
+
+    Somebody we hold no plan and no Stripe customer for does not depend on Stripe:
+    the search by email still runs, and its failure does not stop them.
     """
     async with get_session() as session:
         rows = (await session.execute(
@@ -511,23 +536,40 @@ async def cancel_for_deletion(user_id: str, email: str) -> None:
         return  # payments were never set up here
     _init_stripe()
 
-    for customer in stripe.Customer.list(email=email, limit=100).auto_paging_iter():
-        try:
-            owner = customer.metadata["user_id"] if customer.metadata else None
-        except (KeyError, AttributeError):
-            owner = None
-        if owner == user_id:
-            customers.add(customer.id)
+    try:
+        for customer in stripe.Customer.list(email=email, limit=100).auto_paging_iter():
+            try:
+                owner = customer.metadata["user_id"] if customer.metadata else None
+            except (KeyError, AttributeError):
+                owner = None
+            if owner == user_id:
+                customers.add(customer.id)
 
-    for customer_id in customers:
-        # A checkout still open in another tab would start billing after the deletion.
-        for checkout in stripe.checkout.Session.list(customer=customer_id, status="open").auto_paging_iter():
-            stripe.checkout.Session.expire(checkout.id)
-        for sub in stripe.Subscription.list(customer=customer_id, status="all", limit=100).auto_paging_iter():
-            sub_ids.add(sub.id)
+        for customer_id in customers:
+            try:
+                # A checkout still open in another tab would start billing after the deletion.
+                for checkout in stripe.checkout.Session.list(
+                    customer=customer_id, status="open"
+                ).auto_paging_iter():
+                    stripe.checkout.Session.expire(checkout.id)
+                for sub in stripe.Subscription.list(
+                    customer=customer_id, status="all", limit=100
+                ).auto_paging_iter():
+                    sub_ids.add(sub.id)
+            except stripe.InvalidRequestError as exc:
+                if not _is_missing(exc):
+                    raise
+                logger.warning("Stripe does not know customer %s", customer_id)
+    except stripe.StripeError:
+        if sub_ids or customers:
+            raise
+        logger.warning("ALERT deleting user %s without an answer from Stripe: we hold no plan "
+                       "and no customer for them", user_id, exc_info=True)
+        return
 
-    for sub_id in sub_ids:
-        cancel_now(sub_id)
+    for sub_id in sorted(sub_ids):
+        if cancel_now(sub_id):
+            cancelled.append(sub_id)
 
 
 async def get_subscription_status(user_id: str) -> dict | None:

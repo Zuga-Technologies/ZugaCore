@@ -1171,6 +1171,9 @@ async def find_sign_ins(record) -> list[str]:
     return list(dict.fromkeys(found))
 
 
+_PLAN_CANCELLED = " Your subscription is cancelled and will not be charged again."
+
+
 async def _hard_delete_user(record) -> dict:
     """Hard-delete a user from SuperTokens Core, the app DB and everything a hook covers.
 
@@ -1207,7 +1210,7 @@ async def _hard_delete_user(record) -> dict:
 
     person = Person(record.id, record.email, tuple(sign_ins))
     try:
-        await stop_billing(person)
+        manifest["subscription_cancelled"] = await stop_billing(person)
     except BillingNotStopped as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
@@ -1228,7 +1231,17 @@ async def _hard_delete_user(record) -> dict:
             manifest["sign_ins_deleted"] += 1
         manifest["supertokens_deleted"] = bool(sign_ins)
 
-    manifest.update(await delete_person_data(person, delete_sign_ins))
+    try:
+        manifest.update(await delete_person_data(person, delete_sign_ins))
+    except Exception:
+        if not manifest["subscription_cancelled"]:
+            raise
+        logger.exception("Deletion of %s failed after its subscription was cancelled", record.id)
+        raise HTTPException(
+            status_code=500,
+            detail="Your account could not be deleted yet, so it is still here. "
+            "Please sign in and try again, or contact us." + _PLAN_CANCELLED,
+        )
     return manifest
 
 
@@ -1321,6 +1334,7 @@ async def delete_own_account(
         raise HTTPException(
             status_code=500,
             detail="Some of your data could not be deleted yet, so your account is still here. "
-            "Please sign in and try again, or contact us.",
+            "Please sign in and try again, or contact us."
+            + (_PLAN_CANCELLED if manifest["subscription_cancelled"] else ""),
         )
     return {"status": "ok", "deleted": manifest}

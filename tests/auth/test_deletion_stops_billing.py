@@ -135,10 +135,10 @@ def test_account_without_payments_set_up_still_deletes(client, sql, monkeypatch)
     assert _delete(client).status_code == 200
 
 
-def _tebex_plan(sql, expires="NULL"):
+def _tebex_plan(sql, expires="NULL", status="active"):
     sql("CREATE TABLE gamer_subscription (user_id TEXT, tier TEXT, status TEXT,"
         " tebex_transaction_id TEXT, expires_at DATETIME)",
-        f"INSERT INTO gamer_subscription VALUES ('{UID}', 'pro', 'active', 'tbx-1', {expires})")
+        f"INSERT INTO gamer_subscription VALUES ('{UID}', 'pro', '{status}', 'tbx-1', {expires})")
 
 
 def test_renewing_tebex_plan_blocks_deletion_before_anything_is_touched(client, sql, vendor):
@@ -158,3 +158,118 @@ def test_tebex_plan_already_set_to_end_does_not_block(client, sql, monkeypatch):
     _tebex_plan(sql, expires="'2027-01-01'")
 
     assert _delete(client).status_code == 200
+
+
+# ── Stripe does not know it, or nothing was ever bought ─────────────────
+
+
+def _raise(error):
+    def call(*args, **kwargs):
+        raise error
+
+    return call
+
+
+def _unknown(kind="subscription", code="resource_missing"):
+    return stripe.InvalidRequestError(f"No such {kind}", param="id", code=code)
+
+
+def test_a_stored_plan_stripe_does_not_know_does_not_block(client, sql, vendor, monkeypatch):
+    _subscribed(sql)
+    monkeypatch.setattr(stripe.Customer, "list", lambda **kw: Page())
+    monkeypatch.setattr(stripe.checkout.Session, "list", _raise(_unknown("customer")))
+    monkeypatch.setattr(stripe.Subscription, "list", _raise(_unknown("customer")))
+    monkeypatch.setattr(stripe.Subscription, "retrieve", _raise(_unknown()))
+
+    res = _delete(client)
+
+    assert res.status_code == 200, res.text
+
+
+def test_any_other_stripe_refusal_still_keeps_the_account(client, sql, vendor, monkeypatch):
+    _subscribed(sql)
+    monkeypatch.setattr(stripe.Subscription, "retrieve", _raise(_unknown(code="something_else")))
+
+    assert _delete(client).status_code == 409
+
+
+@pytest.mark.parametrize("error", [
+    stripe.APIConnectionError("Stripe is down"), stripe.AuthenticationError("bad key")])
+def test_someone_who_never_paid_can_delete_while_stripe_is_unusable(client, sql, vendor, monkeypatch, error):
+    for target in (stripe.Customer, stripe.Subscription, stripe.checkout.Session):
+        monkeypatch.setattr(target, "list", _raise(error))
+
+    res = _delete(client)
+
+    assert res.status_code == 200, res.text
+
+
+# ── failing after the cancel ────────────────────────────────────────────
+
+
+def _broken_cleaner(monkeypatch):
+    async def cleaner(person, preview):
+        raise OSError("file store is away")
+
+    monkeypatch.setitem(ad._hooks, "broken", cleaner)
+
+
+def test_deletion_failing_after_the_cancel_says_the_plan_is_cancelled(client, sql, vendor, monkeypatch):
+    _subscribed(sql)
+    _broken_cleaner(monkeypatch)
+
+    res = _delete(client)
+
+    assert res.status_code == 500, res.text
+    assert vendor.subs["sub_row"] == "canceled"
+    assert "subscription is cancelled" in res.json()["detail"]
+    assert sql(f"SELECT id FROM users WHERE id = '{UID}'") == [(UID,)]
+
+
+def test_deletion_crashing_after_the_cancel_says_the_plan_is_cancelled(client, sql, vendor, monkeypatch):
+    _subscribed(sql)
+
+    async def crash(*args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(ad, "delete_person_data", crash)
+
+    res = _delete(client)
+
+    assert res.status_code == 500, res.text
+    assert "subscription is cancelled" in res.json()["detail"]
+
+
+def test_deletion_failing_with_no_plan_says_nothing_about_one(client, sql, vendor, monkeypatch):
+    _broken_cleaner(monkeypatch)
+    monkeypatch.setattr(stripe.Customer, "list", lambda **kw: Page())
+
+    res = _delete(client)
+
+    assert res.status_code == 500, res.text
+    assert "subscription" not in res.json()["detail"]
+
+
+def test_a_half_done_cancel_says_one_plan_is_already_cancelled(client, sql, vendor, monkeypatch):
+    _subscribed(sql)
+    working = stripe.Subscription.cancel
+
+    def cancel(sid):
+        if sid == "sub_unrecorded":
+            raise stripe.APIConnectionError("Stripe is down")
+        working(sid)
+
+    monkeypatch.setattr(stripe.Subscription, "cancel", cancel)
+
+    res = _delete(client)
+
+    assert res.status_code == 409, res.text
+    assert vendor.subs["sub_row"] == "canceled"
+    assert "already cancelled" in res.json()["detail"]
+
+
+def test_a_refunded_tebex_plan_still_blocks_deletion(client, sql, monkeypatch):
+    monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
+    _tebex_plan(sql, status="revoked")
+
+    assert _delete(client).status_code == 409

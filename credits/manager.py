@@ -759,26 +759,48 @@ async def add_purchased_tokens(user_id: str, tokens: float, stripe_id: str | Non
     return {"tokens_added": tokens, "new_total": total}
 
 
+async def _clawed_back(session, user_id: str, payment_ref: str) -> float:
+    """Tokens already taken back for one payment, by any refund or dispute of it."""
+    total = await session.scalar(
+        select(func.coalesce(func.sum(TokenTransaction.amount), 0)).where(
+            TokenTransaction.user_id == user_id,
+            TokenTransaction.type == "refund",
+            TokenTransaction.reason.in_([f"refund:{payment_ref}", f"dispute:{payment_ref}"]),
+        )
+    )
+    return -float(total)
+
+
 async def claw_back_purchased_tokens(
     user_id: str,
     tokens: float,
     stripe_id: str | None = None,
     reason: str = "stripe_refund",
+    payment_ref: str | None = None,
+    credited: float = 0,
 ) -> dict:
     """Deduct purchased tokens from a user's wallet on refund or dispute.
 
     Floors at zero — already-spent tokens aren't recovered. Standard
     digital-goods policy: vendor accepts the loss on refund-after-use rather
     than letting balances go negative (which would block future grants).
+
+    With `payment_ref`, all the claw-backs of that payment together never take more
+    than the `credited` it gave: a part refund and then a dispute is one payment.
     """
     if tokens <= 0:
         raise ValueError(f"tokens must be positive, got {tokens}")
     async with get_session() as session:
         balance = await _get_or_create_balance(session, user_id)
-        deductions, total = await _debit(
-            session, balance, tokens, require_full=False,
-            buckets=(("purchased", "purchased_tokens"),), warn_short=False,
-        )
+        if payment_ref:
+            tokens = min(tokens, max(0.0, credited - await _clawed_back(session, user_id, payment_ref)))
+            reason = f"{reason}:{payment_ref}"
+        deductions, total = [], _wallet_total(balance)
+        if tokens > 0:
+            deductions, total = await _debit(
+                session, balance, tokens, require_full=False,
+                buckets=(("purchased", "purchased_tokens"),), warn_short=False,
+            )
         actual = sum(d["amount"] for d in deductions)
 
         session.add(TokenTransaction(
@@ -802,17 +824,27 @@ async def claw_back_subscription_tokens(
     user_id: str,
     cycle_tokens: float,
     bonus_tokens: float,
+    fraction: float,
     stripe_id: str,
     reason: str = "stripe_refund",
+    payment_ref: str | None = None,
 ) -> dict:
     """Take back a refunded cycle: its tokens, and the signup bonus if it was the first.
 
+    `cycle_tokens` and `bonus_tokens` are what the payment gave, `fraction` the share
+    refunded now. With `payment_ref`, its claw-backs never total more than it gave.
     The cycle's tokens come out of this cycle's bucket, then the rolled-over one;
     the bonus was paid into the purchased bucket. Floors at zero, like a top-up
     refund. One ledger row, keyed on the refund or dispute id.
     """
     async with get_session() as session:
         balance = await _get_or_create_balance(session, user_id)
+        credited = cycle_tokens + bonus_tokens
+        if payment_ref and credited > 0:
+            left = max(0.0, credited - await _clawed_back(session, user_id, payment_ref))
+            fraction = min(fraction, left / credited)
+            reason = f"{reason}:{payment_ref}"
+        cycle_tokens, bonus_tokens = cycle_tokens * fraction, bonus_tokens * fraction
         taken, total = [], _wallet_total(balance)
         for tokens, buckets in (
             (cycle_tokens, (("subscription", "sub_tokens"), ("subscription_rollover", "sub_rollover"))),

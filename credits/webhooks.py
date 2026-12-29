@@ -39,6 +39,7 @@ from core.credits.stripe_service import (
     SUBSCRIPTION_TIERS,
     TOPUP_PACKS,
     cancel_now,
+    subscription_has_ended,
 )
 from core.database.session import get_session
 
@@ -279,22 +280,36 @@ async def _record_pending_subscription(session: dict, metadata: dict) -> None:
     """Note a plan whose first payment has not cleared, without giving anything.
 
     The row stops a second plan being bought meanwhile (hm-#1360) and lets account
-    deletion find this one. An open plan's row is left alone.
+    deletion find this one. An open plan's row is left alone, and so is the row of
+    this same plan: a redelivery must not turn a bounced one back into "pending",
+    which nothing would ever end. A plan the row does not name is asked about at
+    Stripe first, for the same reason.
     """
     tier = metadata.get("tier")
-    if tier not in SUBSCRIPTION_TIERS:
+    stripe_sub_id = session.get("subscription")
+    if tier not in SUBSCRIPTION_TIERS or not stripe_sub_id:
+        return
+    query = select(Subscription).where(Subscription.user_id == metadata["user_id"])
+
+    def may_record(row) -> bool:
+        return row is None or (
+            row.stripe_sub_id != stripe_sub_id and row.status in ("expired", "cancelled")
+        )
+
+    async with get_session() as db:
+        if not may_record((await db.execute(query)).scalar_one_or_none()):
+            return
+    if subscription_has_ended(stripe_sub_id):  # no transaction held across the call
         return
     async with get_session() as db:
-        sub = (await db.execute(
-            select(Subscription).where(Subscription.user_id == metadata["user_id"])
-        )).scalar_one_or_none()
+        sub = (await db.execute(query)).scalar_one_or_none()
+        if not may_record(sub):
+            return
         if sub is None:
             sub = Subscription(user_id=metadata["user_id"])
             db.add(sub)
-        elif sub.status not in ("expired", "cancelled"):
-            return
         sub.tier = tier
-        sub.stripe_sub_id = session.get("subscription")
+        sub.stripe_sub_id = stripe_sub_id
         sub.stripe_cust_id = session.get("customer")
         sub.status = "pending"
         sub.tokens_per_cycle = SUBSCRIPTION_TIERS[tier]["tokens"]
@@ -695,10 +710,12 @@ async def _claw_back_subscription(charge: dict, refund_fraction: float, idempote
         idempotency_id, "refund",
         lambda: claw_back_subscription_tokens(
             cycle.user_id,
-            cycle.amount * refund_fraction,
-            (bonus.amount if bonus else 0) * refund_fraction,
+            cycle.amount,
+            bonus.amount if bonus else 0,
+            refund_fraction,
             stripe_id=idempotency_id,
             reason=reason,
+            payment_ref=charge["payment_intent"],
         ),
     )
     if result is None:
@@ -736,6 +753,8 @@ async def _claw_back_for_charge(charge: dict, refund_fraction: float, idempotenc
             tokens=tokens_to_claw_back,
             stripe_id=idempotency_id,
             reason=reason,
+            payment_ref=payment_intent,
+            credited=original.amount,
         ),
     )
     if result is None:
