@@ -123,3 +123,31 @@ async def test_text_in_content_parts_counts_toward_the_estimate(provider):
     r = await _post("/api/ai/chat", {**BODY, "messages": [{"role": "user", "content": parts}]})
     assert r.status_code == 402
     assert provider.await_count == 0
+
+
+# ── one model is sold (hm-#1472) ────────────────────────────────────────
+
+
+async def _balance():
+    return (await manager.get_balance("u1"))["total"]
+
+
+@pytest.mark.parametrize("model", ["claude-opus-4-6", "llama-3.3-70b", "Kimi-K2-5", "gpt-5", "fastest"])
+async def test_another_model_is_refused_before_the_provider_is_called(provider, model):
+    before = await _balance()
+
+    r = await _post("/api/ai/chat", {**BODY, "model": model})
+
+    assert r.status_code == 400, r.text
+    assert r.json()["detail"]["error"] == "unsupported_model"
+    assert "kimi-k2-5" in r.json()["detail"]["message"]
+    assert provider.await_count == 0
+    assert await _ledger() == [] and await _balance() == before
+
+
+@pytest.mark.parametrize("extra", [{}, {"model": None}, {"model": ""}, {"model": "kimi-k2-5"}, {"model": "fast"}])
+async def test_every_name_callers_send_runs_the_one_model(provider, extra):
+    r = await _post("/api/ai/chat", {**BODY, **extra})
+
+    assert r.status_code == 200, r.text
+    assert provider.await_args.kwargs["model"] == "kimi-k2-5"

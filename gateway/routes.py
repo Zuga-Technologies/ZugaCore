@@ -36,6 +36,11 @@ from core.gateway.providers import (
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["ai-gateway"])
 
+# One model is sold (hm-#1472), because there is one price: every call is billed at
+# the kimi-k2-5 rate, so passing another name through sold a dearer model at it.
+# These are the names that mean it; "fast" is what Spiritus onboarding sends.
+_MODEL_NAMES = (None, "", VENICE_DEFAULT_MODEL, "fast")
+
 
 async def _reject_if_over_limit(user_id: str, user_email: str, est_tokens: float) -> None:
     """Raise 402 if the wallet or the user's own monthly cap can't cover the estimate."""
@@ -72,7 +77,7 @@ class ChatRequest(BaseModel):
     )
     task: str = Field(default="chat", max_length=64, description="Studio/feature identifier for cost tracking")
     max_tokens: int = Field(default=4096, ge=1, le=16384)
-    model: str | None = Field(default=None, max_length=128, description="Model override (default: kimi-k2-5)")
+    model: str | None = Field(default=None, max_length=128, description="Only kimi-k2-5 (or 'fast', same model)")
 
 
 class ChatResponse(BaseModel):
@@ -94,10 +99,19 @@ async def ai_chat(
 ) -> ChatResponse:
     """Token-gated AI text completion via Venice AI.
 
-    Returns 402 with a structured body if the user's wallet or monthly cap can't
+    Returns 400 for any model but the one sold, 402 with a structured body if the user's wallet or monthly cap can't
     cover the pre-flight estimate, and 503 if the day's AI budget can't. Both are
     asked BEFORE the provider call (hm-#1386); actual cost is deducted after it.
     """
+    if body.model not in _MODEL_NAMES:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "unsupported_model",
+                "message": f"Only the {VENICE_DEFAULT_MODEL} model is available. Leave 'model' out.",
+            },
+        )
+
     # Build messages
     if body.messages:
         messages = body.messages
@@ -122,7 +136,7 @@ async def ai_chat(
     try:
         result = await call_venice(
             messages=messages,
-            model=body.model,
+            model=VENICE_DEFAULT_MODEL,
             max_tokens=body.max_tokens,
         )
     except (RuntimeError, httpx.HTTPStatusError, httpx.TransportError):
