@@ -262,7 +262,7 @@ OPTIONAL: frozenset[str] = frozenset(
 #: only that column is left alone.
 KEEP: dict[str, str] = {
     # Money. Waiting on Mike for how long (hivemind #1332).
-    "gamer_payment_event": "payment record: real-money purchase and refund events from Tebex",
+    "gamer_payment_event": "payment record: real-money purchase and refund events",
     "gamer_token_ledger": "payment record: only 'purchase' rows and their refunds are left",
     "forge_purchases": "sale record between two people: the other side's proof of the sale",
     # Proof. Waiting on Mike, same question.
@@ -409,40 +409,18 @@ async def _stop_stripe(person: Person, tables: dict[str, list[str]]) -> bool:
     return bool(cancelled)
 
 
-# Tebex (Ludus): we cannot cancel it from here, so a plan that will still renew
-# blocks the deletion. expires_at is set once Tebex says a cancel was asked for.
-# "revoked" is a refunded or disputed plan: access is gone, the billing may not be.
-_TEBEX_STILL_BILLING = (
-    "{user_id} AND status IN ('active', 'revoked') AND tier <> 'free' "
-    "AND tebex_transaction_id IS NOT NULL AND expires_at IS NULL"
-)
-
-
-async def _stop_tebex(person: Person, tables: dict[str, list[str]], session) -> None:
-    if "gamer_subscription" not in tables:
-        return
-    sql, binds = _sql(f"SELECT COUNT(*) FROM gamer_subscription WHERE {_TEBEX_STILL_BILLING}", person)
-    if (await session.execute(text(sql), binds)).scalar_one():
-        raise BillingNotStopped(
-            "Nothing was deleted: you have a Ludus plan that Tebex would keep charging. "
-            "Cancel it first with the link in your Tebex receipt email, then delete your account."
-        )
-
-
 async def stop_billing(person: Person) -> bool:
     """Make sure nobody keeps charging this person. Raises BillingNotStopped.
 
     True if a Stripe plan was cancelled here, which the caller must tell them if
     the deletion then fails.
 
-    Call it before deleting anything. Tebex is checked first: it can only refuse,
-    and a refusal must not come after Stripe has already cancelled.
+    Call it before deleting anything.
     """
     from core.database.session import get_session
 
     async with get_session() as session:
         tables = await _read_schema(session)
-        await _stop_tebex(person, tables, session)
     return await _stop_stripe(person, tables)
 
 

@@ -135,31 +135,6 @@ def test_account_without_payments_set_up_still_deletes(client, sql, monkeypatch)
     assert _delete(client).status_code == 200
 
 
-def _tebex_plan(sql, expires="NULL", status="active"):
-    sql("CREATE TABLE gamer_subscription (user_id TEXT, tier TEXT, status TEXT,"
-        " tebex_transaction_id TEXT, expires_at DATETIME)",
-        f"INSERT INTO gamer_subscription VALUES ('{UID}', 'pro', '{status}', 'tbx-1', {expires})")
-
-
-def test_renewing_tebex_plan_blocks_deletion_before_anything_is_touched(client, sql, vendor):
-    _subscribed(sql)
-    _tebex_plan(sql)
-
-    res = _delete(client)
-
-    assert res.status_code == 409, res.text
-    assert "Tebex" in res.json()["detail"]
-    assert vendor.subs["sub_row"] == "active"  # Stripe was not touched either
-    assert sql(f"SELECT id FROM users WHERE id = '{UID}'") == [(UID,)]
-
-
-def test_tebex_plan_already_set_to_end_does_not_block(client, sql, monkeypatch):
-    monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
-    _tebex_plan(sql, expires="'2027-01-01'")
-
-    assert _delete(client).status_code == 200
-
-
 # ── Stripe does not know it, or nothing was ever bought ─────────────────
 
 
@@ -266,10 +241,3 @@ def test_a_half_done_cancel_says_one_plan_is_already_cancelled(client, sql, vend
     assert res.status_code == 409, res.text
     assert vendor.subs["sub_row"] == "canceled"
     assert "already cancelled" in res.json()["detail"]
-
-
-def test_a_refunded_tebex_plan_still_blocks_deletion(client, sql, monkeypatch):
-    monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
-    _tebex_plan(sql, status="revoked")
-
-    assert _delete(client).status_code == 409
