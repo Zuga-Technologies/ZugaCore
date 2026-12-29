@@ -290,7 +290,9 @@ async def my_subscription(user: CurrentUser = Depends(get_current_user)) -> dict
     if not status:
         return {"subscribed": False}
     return {
-        "subscribed": status["status"] in ("active", "cancelling"),
+        # past_due counts: it is what shows the plan card and its Manage billing button,
+        # the only place to fix the card (hm-#1360). Nothing grants access from this flag.
+        "subscribed": status["status"] in ("active", "cancelling", "past_due"),
         **status,
     }
 

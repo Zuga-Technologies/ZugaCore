@@ -270,6 +270,28 @@ async def charge_offsession(user_id: str, pack: str) -> dict:
 
 # ── Checkout Sessions ────────────────────────────────────────────────
 
+_FINISHED_STATUSES = ("expired", "cancelled")
+
+
+def _already_subscribed_message(sub: Subscription) -> str:
+    """Why a second plan is refused, and what to do instead, in the buyer's words."""
+    if sub.status == "active":
+        return (
+            f"You already have an active {sub.tier} subscription. To change or cancel it, "
+            "open Manage billing. You can also buy a top-up instead."
+        )
+    if sub.status == "cancelling":
+        return (
+            f"Your {sub.tier} plan is set to cancel but has not ended yet. Open Manage billing "
+            "to resume it, buy a top-up, or subscribe again after it ends."
+        )
+    return (
+        f"Your {sub.tier} plan is still open because its last payment did not go through. "
+        "Open Manage billing and update your card on that plan, or cancel it there. "
+        "A second plan would bill you twice."
+    )
+
+
 async def create_checkout_subscription(
     user_id: str,
     email: str,
@@ -285,20 +307,20 @@ async def create_checkout_subscription(
     if tier not in SUBSCRIPTION_TIERS:
         raise ValueError(f"Invalid tier: {tier}. Must be one of {list(SUBSCRIPTION_TIERS.keys())}")
 
-    # Prevent duplicate subscriptions — one active sub per account
+    # One live plan per account (hm-#1360). Every status but a finished one can still
+    # be billed by Stripe: past_due is being retried, and "cancelling" may be a past_due
+    # plan too (the webhook stores the scheduled cancel over the failed payment). A
+    # second checkout would overwrite this row and orphan the old, still-billing plan.
     async with get_session() as session_db:
         result = await session_db.execute(
             select(Subscription).where(
                 Subscription.user_id == user_id,
-                Subscription.status == "active",
+                Subscription.status.not_in(_FINISHED_STATUSES),
             )
         )
         existing = result.scalar_one_or_none()
         if existing:
-            raise ValueError(
-                f"You already have an active {existing.tier} subscription. "
-                f"Cancel it first or purchase a top-up instead."
-            )
+            raise ValueError(_already_subscribed_message(existing))
 
     _init_stripe()
     tier_info = SUBSCRIPTION_TIERS[tier]

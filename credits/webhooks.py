@@ -405,7 +405,12 @@ async def _handle_invoice_paid(invoice: dict) -> dict:
         sub = result.scalar_one_or_none()
 
         if not sub:
-            logger.warning("Invoice paid for unknown subscription: %s", stripe_sub_id)
+            # Money taken and no tokens to give it to (hm-#1360). Still a 200: a retry
+            # can never find the row, and a failing endpoint gets disabled by Stripe.
+            logger.error(
+                "ALERT paid invoice for unknown subscription, no tokens credited: "
+                "invoice=%s subscription=%s", invoice.get("id"), stripe_sub_id,
+            )
             return {"status": "error", "reason": "subscription not found"}
 
         # Update period dates from Stripe

@@ -318,6 +318,9 @@ onMounted(() => store.fetchAll())
           </button>
         </div>
       </div>
+      <p v-if="store.subscription.status === 'past_due'" class="bp-error" role="alert">
+        Your last payment did not go through. Open Manage billing to update your card.
+      </p>
       <p v-if="store.cancelError" class="bp-error" role="alert">{{ store.cancelError }}</p>
     </section>
 
