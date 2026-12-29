@@ -24,9 +24,12 @@ Usage:
 import json
 import logging
 import os
+import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import case, func, literal, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.attributes import set_committed_value
 
 from core.credits.models import CreditLedger, Subscription, TokenBalance, TokenTransaction
@@ -415,6 +418,21 @@ async def can_spend(
         return total >= estimated_tokens
 
 
+@dataclass(frozen=True)
+class SpendReceipt:
+    """What one successful spend took, so refund_spend can put exactly that back."""
+
+    ref: str
+    user_id: str
+    tokens: float
+    cost_usd: float
+    service: str
+    reason: str
+    model: str | None = None
+    deductions: tuple[tuple[str, float], ...] = ()  # (source, amount); empty for an admin
+    cap_period_start: datetime | None = None  # the window it was counted against, if any
+
+
 async def try_spend(
     user_id: str,
     email: str,
@@ -433,9 +451,31 @@ async def try_spend(
     Returns True if spend succeeded, False if insufficient tokens or over the cap.
 
     This is the PREFERRED way to spend tokens. Use this instead of
-    separate can_spend() + record_spend() calls.
+    separate can_spend() + record_spend() calls. Use spend_with_receipt() when the
+    paid-for work can fail to start and the charge must then be handed back.
     """
+    receipt = await spend_with_receipt(
+        user_id, email, tokens, cost_usd, service, reason, model, metadata,
+    )
+    return receipt is not None
+
+
+async def spend_with_receipt(
+    user_id: str,
+    email: str,
+    tokens: float,
+    cost_usd: float,
+    service: str,
+    reason: str,
+    model: str | None = None,
+    metadata: dict | None = None,
+) -> SpendReceipt | None:
+    """try_spend, returning what was taken (None if the spend was refused)."""
     _validate_user_id(user_id)
+    receipt = dict(
+        ref=uuid.uuid4().hex, user_id=user_id, tokens=tokens, cost_usd=cost_usd,
+        service=service, reason=reason, model=model,
+    )
     # Admins bypass the gate but still get audited
     if _is_unlimited(email):
         ident = await _get_user_identity(user_id)
@@ -444,7 +484,7 @@ async def try_spend(
         if not ident or (ident[0].lower() == email.lower() and ident[1]):
             # Admin confirmed — record spend for audit but don't deduct
             await _record_admin_spend(user_id, tokens, cost_usd, service, reason, model, metadata)
-            return True
+            return SpendReceipt(**receipt)
 
     async with get_session() as session:
         balance = await _get_or_create_balance(session, user_id, for_update=True)
@@ -453,8 +493,9 @@ async def try_spend(
         # monthly cap window (opt-in; rolls every 30 days)
         debited = await _debit(session, balance, tokens, require_full=True, capped=True)
         if debited is None:
-            return False
+            return None
         deductions, total_after = debited
+        counted_in = balance.cap_period_start if balance.monthly_cap_tokens is not None else None
 
         source_summary = ", ".join(f"{d['source']}={d['amount']:.1f}" for d in deductions)
 
@@ -490,6 +531,72 @@ async def try_spend(
     if os.environ.get("AUTOTOPUP_ENABLED", "").strip().lower() == "true":
         await maybe_autotopup(user_id)
 
+    return SpendReceipt(
+        **receipt,
+        deductions=tuple((d["source"], d["amount"]) for d in deductions),
+        cap_period_start=counted_in,
+    )
+
+
+async def refund_spend(receipt: SpendReceipt) -> bool:
+    """Undo one spend: tokens back to the buckets they came from, cap room back.
+
+    Returns False, changing nothing, if this receipt was already refunded: the refund
+    row's stripe_id is unique per type (uq_token_transaction_stripe_id_type), so a
+    second refund's whole transaction rolls back, even from another process. Cap room
+    is only returned while the window the spend was counted in is still the current one.
+    """
+    ref = f"refund:{receipt.ref}"
+    columns = dict(_SPEND_ORDER)
+    amount = sum(taken for _, taken in receipt.deductions)
+    try:
+        async with get_session() as session:
+            balance = await _get_or_create_balance(session, receipt.user_id)
+            values = {
+                columns[source]: getattr(TokenBalance, columns[source]) + taken
+                for source, taken in receipt.deductions
+            }
+            if receipt.cap_period_start is not None:
+                values["cap_spent_tokens"] = case(
+                    (
+                        TokenBalance.cap_period_start == receipt.cap_period_start,
+                        TokenBalance.cap_spent_tokens - receipt.tokens,
+                    ),
+                    else_=TokenBalance.cap_spent_tokens,
+                )
+            if values and not await _update_wallet(session, balance, update(TokenBalance).values(**values)):
+                raise RuntimeError(f"token wallet {receipt.user_id} disappeared during a refund")
+
+            session.add(TokenTransaction(
+                user_id=receipt.user_id,
+                type="refund",
+                amount=amount,
+                source=receipt.deductions[0][0] if receipt.deductions else "unknown",
+                reason=receipt.reason,
+                stripe_id=ref,
+                balance_after=_wallet_total(balance),
+            ))
+            # The cost audit nets to zero too: the provider was never paid.
+            session.add(CreditLedger(
+                user_id=receipt.user_id,
+                amount=0,  # bridge value — see model docstring
+                cost_usd=-receipt.cost_usd,
+                service=receipt.service,
+                model=receipt.model,
+                reason=receipt.reason,
+                tokens_charged=-receipt.tokens,
+            ))
+    except IntegrityError:
+        async with get_session() as session:
+            done = await session.execute(
+                select(TokenTransaction.id).where(
+                    TokenTransaction.stripe_id == ref, TokenTransaction.type == "refund",
+                )
+            )
+            if done.first() is None:
+                raise
+        return False
+    logger.info("Refunded %.1f tokens to user %s (%s)", receipt.tokens, receipt.user_id, receipt.reason)
     return True
 
 
